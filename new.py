@@ -22,22 +22,12 @@ DEFAULT_CLASS_CONFIG = {
         "names": ["car", "one vehicle", "truck", "bus" , "taxi"],
         "conf": 0.30, "nms": 0.40, "max_area": 0.60, "min_y": 0.0, "max_y": 0.85
     },
-    #2: {
-     #   "names": ["puddle", "water on the ground", "wet spot on asphalt"],
-      #  "conf": 0.20, "nms": 0.30, "max_area": 0.50, "min_y": 0.4, "max_y": 1.0
-    #},
     2: {
-        # Prompts quirúrgicos: Solo mencionan el agua, nunca el entorno.
         "names": ["liquid water puddle", "standing water", "water reflection"],
-        # Exigimos más seguridad para evitar los brillos falsos del asfalto.
-        "conf": 0.35, 
-        "nms": 0.40, 
-        # Un charco real (instancia) casi nunca ocupa más del 60% de tu cámara.
-        "max_area": 0.60, 
-        "min_y": 0.3, 
-        "max_y": 1.0
+        "conf": 0.35, "nms": 0.40, "max_area": 0.60, "min_y": 0.3, "max_y": 1.0,
+        "max_solidity": 0.88  # <--- EL NUEVO PARÁMETRO: Rechaza formas geométricas perfectas
     }
-
+}
 class GroundingDINOMotor:
     def __init__(self):
         self.device = "cuda" if torch.cuda.is_available() else "cpu"

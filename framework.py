@@ -359,6 +359,26 @@ class FrameworkOrchestrator:
                             # Exportador YOLO-Seg: Filtrar el polígono de mayor área
                             if contornos:
                                 cnt_mayor = max(contornos, key=cv2.contourArea)
+                                area_real = cv2.contourArea(cnt_mayor)
+                                
+                                # 🛡️ EL ESCUDO MORFOLÓGICO (Matemática Pura)
+                                # Calculamos la Envoltura Convexa y su área
+                                hull = cv2.convexHull(cnt_mayor)
+                                hull_area = cv2.contourArea(hull)
+                                
+                                # Calcular Solidez (Protección contra división por cero)
+                                solidez = (area_real / hull_area) if hull_area > 0 else 1.0
+                                
+                                # Leer el límite de solidez. Si la clase no lo tiene (ej. Autos), usar 1.0 (permite todo)
+                                cfg_clase = config_final.class_config[cls_target]
+                                limite_solidez = cfg_clase.get("max_solidity", 1.0)
+                                
+                                # EL VEREDICTO: Si es demasiado "recto/geométrico", es calle. Lo aniquilamos.
+                                if solidez > limite_solidez:
+                                    # print(f"  [X] Falso positivo destruido (Solidez: {solidez:.2f} > {limite_solidez})")
+                                    continue # Salta este polígono y NO lo guarda en YOLO
+                                
+                                # Si sobrevivió al filtro, procedemos a guardar en YOLO
                                 # Normalización [0, 1] de vértices para YOLO
                                 cnt_flat = cnt_mayor.flatten().astype(float)
                                 cnt_flat[0::2] /= w # Todas las X
