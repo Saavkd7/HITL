@@ -7,12 +7,15 @@ import numpy as np
 from PIL import Image
 import groundingdino.datasets.transforms as T
 from groundingdino.util.inference import load_model, predict
-
+import sys
 # Importaciones de SAM 2
 from sam2.build_sam import build_sam2
 from sam2.sam2_image_predictor import SAM2ImagePredictor
 import hydra
 from hydra import initialize_config_dir
+
+# 1. Primero configuramos la ruta para que Python sepa dónde buscar 
+sys.path.append('/home/kevin/Documents/Grounded-SAM-2')
 
 DEFAULT_CLASS_CONFIG = {
     0: {
@@ -28,7 +31,7 @@ DEFAULT_CLASS_CONFIG = {
 class GroundingDINOMotor:
     def __init__(self):
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        MODULE_ROOT = os.path.dirname(os.path.abspath(__file__))
+        MODULE_ROOT = "/home/kevin/Documents/Grounded-SAM-2"
         
         # 1. INICIALIZAR DINO
         GD_CHECKPOINT = "/app/gdino_checkpoints/groundingdino_swinb_cogcoor.pth"

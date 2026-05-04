@@ -1,3 +1,4 @@
+
 import os
 import cv2
 import json
@@ -7,11 +8,26 @@ import sys
 import torch 
 from pathlib import Path
 
+## ==========================================
+# 1. BACKEND CONFIGURATION (Grounded-SAM-2)
 # ==========================================
-# 1. BACKEND CONFIGURATION
-# ==========================================
-try: import new as backend_dino
-except ImportError: sys.exit("❌ ERROR: 'new.py' not found. Please verify your backend path.")
+# Definimos la ruta exacta donde me dijiste que está el archivo
+BACKEND_FOLDER = "/home/kevin/Documents/Grounded-SAM-2"
+
+if os.path.exists(BACKEND_FOLDER):
+    if BACKEND_FOLDER not in sys.path:
+        sys.path.append(BACKEND_FOLDER)
+    print(f"✅ Dirección encontrada: {BACKEND_FOLDER}")
+else:
+    sys.exit(f"❌ ERROR: La carpeta {BACKEND_FOLDER} no existe. Verifica el nombre.")
+
+try: 
+    import new as backend_dino
+    print("🚀 Backend 'new.py' cargado exitosamente desde Grounded-SAM-2")
+except ImportError as e: 
+    print(f"❌ ERROR: No se pudo importar 'new'. ¿El archivo se llama exactamente 'new.py'?")
+    print(f"Detalle del error: {e}")
+    sys.exit()
 
 # ==========================================
 # 2. DATA STRUCTURE
