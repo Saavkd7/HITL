@@ -281,5 +281,5 @@ class FrameworkOrchestrator:
         print("="*60 + "\n🏁 DATASET DE SEGMENTACIÓN COMPLETADO.\n" + "="*60)
 
 if __name__ == "__main__":
-    v = os.getenv("VIDEO_FILE", "video.mp4")
+    v = os.getenv("VIDEO_FILE", "29.mp4")
     FrameworkOrchestrator(v, "output/temp_frames", "output/dataset_final").start_pipeline()

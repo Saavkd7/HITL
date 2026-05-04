@@ -34,8 +34,8 @@ class GroundingDINOMotor:
         MODULE_ROOT = "/home/kevin/Documents/Grounded-SAM-2"
         
         # 1. INICIALIZAR DINO
-        GD_CHECKPOINT = "/app/gdino_checkpoints/groundingdino_swinb_cogcoor.pth"
-        GD_CONFIG = "/app/GroundingDINO/groundingdino/config/GroundingDINO_SwinB_cfg.py"
+        GD_CHECKPOINT = os.path.join(MODULE_ROOT, "gdino_checkpoints/groundingdino_swinb_cogcoor.pth") 
+        GD_CONFIG = os.path.join(MODULE_ROOT, "grounding_dino/groundingdino/config/GroundingDINO_SwinB_cfg.py")
         print(f"--> [MOTOR] Inicializando Topógrafo (DINO) en {self.device.upper()}.")
         self.model = load_model(model_config_path=GD_CONFIG, model_checkpoint_path=GD_CHECKPOINT, device=self.device)
         self.transform_pipeline = T.Compose([
