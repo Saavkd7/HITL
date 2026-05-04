@@ -7,13 +7,26 @@ import sys
 import torch 
 from pathlib import Path
 
-# ==========================================
+## ==========================================
 # 1. BACKEND CONFIGURATION (Grounded-SAM-2)
 # ==========================================
-MODULE_PATH = "/mnt/mainvolume/Backup/PROJECTS/Grounded-SAM-2"
-if os.path.exists(MODULE_PATH) and MODULE_PATH not in sys.path: sys.path.append(MODULE_PATH)
-try: import new as backend_dino
-except ImportError: sys.exit("❌ ERROR: 'new.py' not found. Please verify your backend path.")
+# Definimos la ruta exacta donde me dijiste que está el archivo
+BACKEND_FOLDER = "/home/kevin/Documents/Grounded-SAM-2"
+
+if os.path.exists(BACKEND_FOLDER):
+    if BACKEND_FOLDER not in sys.path:
+        sys.path.append(BACKEND_FOLDER)
+    print(f"✅ Dirección encontrada: {BACKEND_FOLDER}")
+else:
+    sys.exit(f"❌ ERROR: La carpeta {BACKEND_FOLDER} no existe. Verifica el nombre.")
+
+try: 
+    import new as backend_dino
+    print("🚀 Backend 'new.py' cargado exitosamente desde Grounded-SAM-2")
+except ImportError as e: 
+    print(f"❌ ERROR: No se pudo importar 'new'. ¿El archivo se llama exactamente 'new.py'?")
+    print(f"Detalle del error: {e}")
+    sys.exit()
 
 # ==========================================
 # 2. DATA STRUCTURE (Project DNA)
@@ -54,6 +67,85 @@ class ConfigPerfil:
             }, f, indent=4)
 
 PALETA_COLORES = [(0, 255, 0), (0, 165, 255), (255, 0, 255), (255, 255, 0), (0, 0, 255), (255, 100, 100)]
+
+
+# ==========================================
+# 2.5 THE GUARDIAN OF PHYSICS (Nuevo Módulo)
+# ==========================================
+class GeometriaEspacial:
+
+    @staticmethod
+    def aplicar_escudo_anti_conductores(cajas_por_clase):
+        """
+        Filtro de Oclusión 2D Avanzado.
+        Protege a los peatones que caminan FRENTE a los coches usando el eje Y (pies).
+        """
+        if 0 not in cajas_por_clase or 1 not in cajas_por_clase:
+            return cajas_por_clase
+
+        personas_validas = []
+        for p_box in cajas_por_clase[0]:
+            px1, py1, px2, py2 = p_box
+            area_p = (px2 - px1) * (py2 - py1)
+            p_pies_y = py2  # Coordenada inferior de la persona (sus pies)
+            adentro = False
+            
+            for c_box in cajas_por_clase[1]:
+                cx1, cy1, cx2, cy2 = c_box
+                
+                ix1, iy1 = max(px1, cx1), max(py1, cy1)
+                ix2, iy2 = min(px2, cx2), min(py2, cy2)
+                
+                if ix1 < ix2 and iy1 < iy2:
+                    area_interseccion = (ix2 - ix1) * (iy2 - iy1)
+                    
+                    # 1. ¿Está ocupando el mismo espacio 2D? (> 60%)
+                    if area_interseccion / area_p > 0.60:
+                        # 2. LEY DE PROFUNDIDAD: Si los pies de la persona están "más arriba" 
+                        # o igual que el borde inferior del coche, está DENTRO o DETRÁS.
+                        if p_pies_y <= cy2:
+                            adentro = True
+                            break 
+            
+            if not adentro:
+                personas_validas.append(p_box)
+                
+        cajas_por_clase[0] = personas_validas
+        return cajas_por_clase
+
+
+    @staticmethod
+    def forjar_prompt_hibrido(cajas, shrink_factor=0.06):
+        """
+        Aplica Contracción de Cajas y Anclaje de Gravedad Sesgado.
+        Devuelve cajas encogidas y puntos anclados al torso (30% Y).
+        """
+        cajas_contraidas = []
+        puntos = []
+        etiquetas = []
+        
+        for x1, y1, x2, y2 in cajas:
+            w = x2 - x1
+            h = y2 - y1
+            
+            # 1. Contracción simétrica (6% por defecto)
+            nx1 = x1 + (w * shrink_factor)
+            ny1 = y1 + (h * shrink_factor)
+            nx2 = x2 - (w * shrink_factor)
+            ny2 = y2 - (h * shrink_factor)
+            cajas_contraidas.append([nx1, ny1, nx2, ny2])
+            
+            # 2. Anclaje de Gravedad (Torso: Centro en X, 30% desde arriba en Y)
+            cx = x1 + (w / 2.0)
+            cy = y1 + (h * 0.30) 
+            
+            # Formato estricto para batching de SAM 2: (N, 1, 2) y (N, 1)
+            puntos.append([[cx, cy]])
+            etiquetas.append([1]) # 1 = Etiqueta de Foreground Positivo
+            
+        return cajas_contraidas, puntos, etiquetas
+
+
 
 # ==========================================
 # 3. THE CALIBRATOR (Swin Embeddings + SAM 2 UI)
@@ -149,10 +241,10 @@ class ZeroLatencyCalibrator:
             img = data["frame"].copy()
             h, w = img.shape[:2]
             
-            # ACOPIO DE CAJAS PARA SAM 2
-            cajas_sobrevivientes = []
-            colores_sobrevivientes = []
-            nombres_sobrevivientes = []
+            # ACOPIO DE CAJAS POR CLASE (Para poder aplicar el filtro físico)
+            diccionario_cajas_crudas = {}
+            colores_crudos = {}
+            nombres_crudos = {}
             total_detectados = 0
             
             for cls_id in lista_clases:
@@ -164,53 +256,93 @@ class ZeroLatencyCalibrator:
                 c_boxes, c_scores = data["boxes_abs"][mask], data["scores"][mask]
                 indices = cv2.dnn.NMSBoxes(bboxes=c_boxes.tolist(), scores=c_scores.tolist(), score_threshold=cfg["conf"], nms_threshold=cfg["nms"])
                 
+                diccionario_cajas_crudas[cls_id] = []
                 if len(indices) > 0:
                     for bx, by, bw_b, bh_b in c_boxes[indices.flatten()]:
-                        # Formato SAM 2: xyxy
-                        cajas_sobrevivientes.append([bx, by, bx + bw_b, by + bh_b])
-                        colores_sobrevivientes.append(PALETA_COLORES[cls_id % len(PALETA_COLORES)])
-                        # Resaltar la clase que estamos editando actualmente
-                        prefix = ">> " if cls_id == active_cls_id else ""
-                        nombres_sobrevivientes.append(f"{prefix}{cfg['names'][0]}")
-                    total_detectados += len(indices)
+                        diccionario_cajas_crudas[cls_id].append([bx, by, bx + bw_b, by + bh_b])
+                        total_detectados += 1
+            
+            # 🛡️ APLICAMOS LA GEOMETRÍA ESPACIAL EN LA UI (El paso que faltaba)
+            diccionario_cajas_filtradas = GeometriaEspacial.aplicar_escudo_anti_conductores(diccionario_cajas_crudas)
+            
+            # Aplanamos de nuevo para SAM 2
+            cajas_sobrevivientes = []
+            colores_sobrevivientes = []
+            nombres_sobrevivientes = []
+            
+            for cls_id, cajas in diccionario_cajas_filtradas.items():
+                for caja in cajas:
+                    cajas_sobrevivientes.append(caja)
+                    colores_sobrevivientes.append(PALETA_COLORES[cls_id % len(PALETA_COLORES)])
+                    prefix = ">> " if cls_id == active_cls_id else ""
+                    nombres_sobrevivientes.append(f"{prefix}{self.config.class_config[cls_id]['names'][0]}")
 
             # RENDERIZADO FLUIDODINÁMICO CON SAM 2
-            if cajas_sobrevivientes:
-                mascaras = self.engine.extraer_mascaras_sam2(data["frame"], cajas_sobrevivientes)
-                overlay = img.copy()
+            if cajas_sobrevivientes: 
+                # 🛡️ MUTACIÓN HÍBRIDA
+                cajas_mutadas, pt_coords, pt_labels = GeometriaEspacial.forjar_prompt_hibrido(cajas_sobrevivientes, shrink_factor=0.06)
+                
+                # Ejecutamos el motor con el Prompt Híbrido
+                mascaras = self.engine.extraer_mascaras_sam2(
+                    data["frame"], 
+                    cajas_mutadas, 
+                    puntos_hibridos=pt_coords, 
+                    etiquetas_puntos=pt_labels
+                )
+                
+                # 🛡️ LA PIEZA FALTANTE: Inicializar el lienzo de Alpha Blending
+                overlay = img.copy() 
                 
                 for i, mascara in enumerate(mascaras):
+                    cls_id_actual = list(self.config.class_config.keys())[active_cls_index]
+                    cfg_clase = self.config.class_config[cls_id_actual]
+                    limite_solidez = cfg_clase.get("max_solidity", 1.0)
+                    
                     color = colores_sobrevivientes[i]
                     nombre = nombres_sobrevivientes[i]
                     x1, y1, x2, y2 = cajas_sobrevivientes[i]
                     
-                    #m = mascara[0].astype(bool)
-                    #overlay[m] = color # Teñido
                     m = mascara[0] if mascara.ndim == 3 else mascara
-                    # 🛡️ COERCIÓN ESTRICTA: Forzamos la matriz a Booleano Puro para pintar
-                    m = m.astype(bool)
-                    overlay[m] = color # Teñido
+                    m_uint8 = m.astype(np.uint8)
                     
-                    # Contornos
-                    contornos, _ = cv2.findContours(m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                    cv2.drawContours(img, contornos, -1, color, 2)
-                    
-                    # Cajas guía (finas)
-                    cv2.rectangle(img, (int(x1), int(y1)), (int(x2), int(y2)), color, 1)
-                    cv2.putText(img, nombre, (int(x1), int(y1) - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+                    # 🛡️ CÁLCULO DE SOLIDEZ EN TIEMPO REAL
+                    contornos, _ = cv2.findContours(m_uint8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                    if contornos:
+                        cnt_mayor = max(contornos, key=cv2.contourArea)
+                        area_real = cv2.contourArea(cnt_mayor)
+                        hull = cv2.convexHull(cnt_mayor)
+                        hull_area = cv2.contourArea(hull)
+                        
+                        solidez_live = (area_real / hull_area) if hull_area > 0 else 1.0
+                        
+                        if solidez_live > limite_solidez:
+                            continue 
+                            
+                        # El puntero ahora encuentra el buffer 'overlay' correctamente inicializado
+                        m_bool = m.astype(bool)
+                        overlay[m_bool] = color
+                        cv2.drawContours(img, [cnt_mayor], -1, color, 2)
+                        cv2.rectangle(img, (int(x1), int(y1)), (int(x2), int(y2)), color, 1)
+                        cv2.putText(img, f"{nombre} (Sol: {solidez_live:.2f})", (int(x1), int(y1) - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
                 
                 # Fusión alfa
                 img = cv2.addWeighted(overlay, 0.4, img, 0.6, 0)
             
             # PANTALLA INDEPENDIENTE DE CONTROLES
-            panel = np.zeros((250, 600, 3), dtype=np.uint8)
+            # Aumentamos un poco el tamaño del panel para que quepa el nuevo texto
+            panel = np.zeros((280, 600, 3), dtype=np.uint8)
             cfg = self.config.class_config[active_cls_id]
+            
+            # Formateo seguro: si la clase no tiene solidez (como los autos), mostramos N/A
+            solidez_str = f"{cfg.get('max_solidity', 1.0):.2f}" if "max_solidity" in cfg else "N/A (No aplica)"
+            
             cv2.putText(panel, f"Frame: {frame_idx+1}/{limite_real} (Norm+Out) | Dets: {total_detectados}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
             cv2.putText(panel, f"FOCUS: [{cfg['names'][0].upper()}] (TAB=Change)", (10, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.7, PALETA_COLORES[active_cls_id % len(PALETA_COLORES)], 2)
             cv2.putText(panel, f"  [W/S] CONF: {cfg['conf']:.2f} | [E/D] NMS: {cfg['nms']:.2f}", (10, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 1)
             cv2.putText(panel, f"  [R/F] MAX AREA: {cfg['max_area']:.2f}", (10, 140), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 1)
             cv2.putText(panel, f"  [T/G] MIN Y (Sky):   {cfg['min_y']:.2f}", (10, 170), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 1)
             cv2.putText(panel, f"  [Y/H] MAX Y (Floor): {cfg['max_y']:.2f}", (10, 200), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 1)
+            cv2.putText(panel, f"  [U/J] MAX SOLIDEZ: {solidez_str}", (10, 240), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (100, 200, 255), 2) # Nuevo Parámetro en azul
             
             cv2.imshow("Omnipotent Physics Calibrator - VISOR", cv2.resize(img, (1280, 720)))
             cv2.imshow("Omnipotent Physics Calibrator - CONTROLES", panel)
@@ -228,6 +360,12 @@ class ZeroLatencyCalibrator:
             elif k == ord('g'): cfg["min_y"] = max(0.00, cfg["min_y"] - 0.05)
             elif k == ord('y'): cfg["max_y"] = min(1.00, cfg["max_y"] + 0.05)
             elif k == ord('h'): cfg["max_y"] = max(0.00, cfg["max_y"] - 0.05)
+            # --- NUEVAS TECLAS PARA SOLIDEZ ---
+            elif k == ord('u'): 
+                if "max_solidity" in cfg: cfg["max_solidity"] = min(1.00, cfg["max_solidity"] + 0.02)
+            elif k == ord('j'): 
+                if "max_solidity" in cfg: cfg["max_solidity"] = max(0.01, cfg["max_solidity"] - 0.02)
+            # ----------------------------------
             elif k in [83, ord('l')]: frame_idx = (frame_idx + 1) % limite_real
             elif k in [81, ord('j')]: frame_idx = (frame_idx - 1) % limite_real
             elif k == 13 or k == 27 or k in [ord('q'), ord('Q')]: break
@@ -325,28 +463,45 @@ class FrameworkOrchestrator:
                     h, w = frame.shape[:2]
                     b_abs = np.array([[int((xc-bw/2)*w), int((yc-bh/2)*h), int(bw*w), int(bh*h)] for xc, yc, bw, bh in b_norm])
                     
-                    cajas_batch = []
-                    clases_batch = []
+                    cajas_por_clase = {} 
                     
-                    # 1. Aplicar la Jaula Física (Filtros del perfil JSON)
                     for cls_id_target, cfg in config_final.class_config.items():
+                        cls_id_int = int(cls_id_target)
                         areas = (b_norm[:, 2] * b_norm[:, 3]) 
                         y_cents = b_norm[:, 1]                
                         
-                        mask = (c_ids == int(cls_id_target)) & (scores >= cfg["conf"]) & (areas <= cfg["max_area"]) & (y_cents >= cfg["min_y"]) & (y_cents <= cfg["max_y"])
+                        mask = (c_ids == cls_id_int) & (scores >= cfg["conf"]) & (areas <= cfg["max_area"]) & (y_cents >= cfg["min_y"]) & (y_cents <= cfg["max_y"])
                         c_boxes_abs, c_scores = b_abs[mask], scores[mask] 
                         
                         indices = cv2.dnn.NMSBoxes(bboxes=c_boxes_abs.tolist(), scores=c_scores.tolist(), score_threshold=cfg["conf"], nms_threshold=cfg["nms"])
                         
+                        cajas_por_clase[cls_id_int] = []
                         if len(indices) > 0:
                             for idx in indices.flatten():
                                 bx, by, bw_b, bh_b = c_boxes_abs[idx]
-                                cajas_batch.append([bx, by, bx + bw_b, by + bh_b])
-                                clases_batch.append(int(cls_id_target))
+                                cajas_por_clase[cls_id_int].append([bx, by, bx + bw_b, by + bh_b])
+
+                    # 🛡️ INVOCAMOS EL ESCUDO UNIFICADO
+                    cajas_por_clase = GeometriaEspacial.aplicar_escudo_anti_conductores(cajas_por_clase)
+
+                    cajas_batch = []
+                    clases_batch = []
+                    for cls_id_int, cajas in cajas_por_clase.items():
+                        for caja in cajas:
+                            cajas_batch.append(caja)
+                            clases_batch.append(cls_id_int)
 
                     # 2. Generación y Exportación de Polígonos SAM 2
                     if cajas_batch:
-                        mascaras = self.dino.extraer_mascaras_sam2(frame, cajas_batch)
+                        # 🛡️ LA CURA APLICADA EN PRODUCCIÓN (Simetría de Pipeline)
+                        cajas_mutadas, pt_coords, pt_labels = GeometriaEspacial.forjar_prompt_hibrido(cajas_batch, shrink_factor=0.06)
+                        
+                        mascaras = self.dino.extraer_mascaras_sam2(
+                            frame, 
+                            cajas_mutadas,
+                            puntos_hibridos=pt_coords,
+                            etiquetas_puntos=pt_labels
+                        )
                         
                         for i, mascara in enumerate(mascaras):
                             cls_target = clases_batch[i]

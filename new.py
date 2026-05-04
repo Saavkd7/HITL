@@ -1,3 +1,4 @@
+import sys  
 import os
 import cv2
 import torch
@@ -5,6 +6,11 @@ import torchvision.ops as ops
 from torchvision.ops import box_convert
 import numpy as np
 from PIL import Image 
+
+# 1. Primero configuramos la ruta para que Python sepa dónde buscar
+sys.path.append('/home/kevin/Documents/Grounded-SAM-2')
+
+# 2. Ahora sí, importamos lo que vive dentro de esa carpeta
 import grounding_dino.groundingdino.datasets.transforms as T 
 from grounding_dino.groundingdino.util.inference import load_model, predict
 from grounding_dino.groundingdino.util.misc import nested_tensor_from_tensor_list
@@ -12,27 +18,36 @@ from grounding_dino.groundingdino.util.misc import nested_tensor_from_tensor_lis
 # El cerebro de segmentación de fluidos y sólidos
 from sam2.build_sam import build_sam2
 from sam2.sam2_image_predictor import SAM2ImagePredictor
+
 os.environ["TRANSFORMERS_OFFLINE"] = "1"
 DEFAULT_CLASS_CONFIG = {
     0: {
-        "names": ["person", "pedestrian", "individual person", "human", "person from behind", "person walking", "back of a person", "small person far away", "distant person"],
-        "conf": 0.15, "nms": 0.60, "max_area": 0.15, "min_y": 0.0, "max_y": 1.0
+        "names": ["pedestrian", "person walking on street", "human standing"],
+        "conf": 0.35, "nms": 0.40, "max_area": 0.15, "min_y": 0.15, "max_y": 1.0 
+        # (Subimos el min_y para ignorar a la gente en los puentes lejanos)
     },
     1: {
-        "names": ["car", "one vehicle", "truck", "bus" , "taxi"],
-        "conf": 0.30, "nms": 0.40, "max_area": 0.60, "min_y": 0.0, "max_y": 0.85
+        "names": ["car", "truck", "bus", "vehicle"],
+        "conf": 0.35, "nms": 0.40, "max_area": 0.70, "min_y": 0.0, "max_y": 0.90
     },
     2: {
-        "names": ["liquid water puddle", "standing water", "water reflection"],
-        "conf": 0.35, "nms": 0.40, "max_area": 0.60, "min_y": 0.3, "max_y": 1.0,
-        "max_solidity": 0.88  # <--- EL NUEVO PARÁMETRO: Rechaza formas geométricas perfectas
-    }
+        # CLASE 2: SOLO ANOMALÍAS LOCALES (Baches con agua)
+        "names": ["liquid water puddle", "small puddle", "standing water"],
+        "conf": 0.35, "nms": 0.40, "max_area": 0.40, "min_y": 0.3, "max_y": 1.0,
+        "max_solidity": 0.88  # Filtro ESTRICTO activado. Destruye calles falsas.
+    },
+    #3: {
+    #    # CLASE 3: INUNDACIONES MASIVAS (Ríos, Vados)
+    #    "names": ["flooded road", "turbulent flood water", "splashing white water", "massive flood"],
+    #    "conf": 0.25, "nms": 0.40, "max_area": 1.00, "min_y": 0.0, "max_y": 1.0,
+    #    "max_solidity": 1.00  # Filtro APAGADO. Permite masas gigantes de agua rectangulares.
+    #}
 }
+
 class GroundingDINOMotor:
     def __init__(self):
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        MODULE_ROOT = os.path.dirname(os.path.abspath(__file__))
-        
+        MODULE_ROOT = "/home/kevin/Documents/Grounded-SAM-2"
         # 1. INICIALIZACIÓN DE GROUNDING DINO (Float32 Puro)
         GD_CHECKPOINT = os.path.join(MODULE_ROOT, "gdino_checkpoints/groundingdino_swinb_cogcoor.pth")
         GD_CONFIG = os.path.join(MODULE_ROOT, "grounding_dino/groundingdino/config/GroundingDINO_SwinB_cfg.py")
@@ -48,19 +63,41 @@ class GroundingDINOMotor:
             T.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
         ])
 
-        # 2. INICIALIZACIÓN DE SAM 2
-        print(f"--> [MOTOR] Inicializando Perfilador Geométrico (SAM 2) en {self.device.upper()}.")
+       # 2. INICIALIZACIÓN DE SAM 2
+        print(f"--> [MOTOR] Inicializando Perfilador Geométrico (SAM 2.1) en {self.device.upper()}.")
         
-        # 🛡️ CORRECCIÓN TERMODINÁMICA: Activamos TF32 para acelerar multiplicaciones de matrices,
-        # pero ELIMINAMOS el `autocast().__enter__()` global para no envenenar a DINO con BFloat16.
-        if self.device == "cuda" and torch.cuda.get_device_properties(0).major >= 8:
-            torch.backends.cuda.matmul.allow_tf32 = True
-            torch.backends.cudnn.allow_tf32 = True
-                
-        SAM2_CHECKPOINT = os.path.join(MODULE_ROOT, "checkpoints/sam2_hiera_large.pt") 
-        SAM2_CONFIG = "configs/sam2/sam2_hiera_l.yaml" 
+        # Rutas absolutas para que no haya pérdida
+        # MODULE_ROOT es /home/kevin/Documents/Grounded-SAM-2/ según tu log
+        CHECKPOINT = os.path.join(MODULE_ROOT, "checkpoints/sam2.1_hiera_large.pt")
         
-        self.sam2_model = build_sam2(SAM2_CONFIG, SAM2_CHECKPOINT, device=self.device)
+        # 📂 Forzamos la ruta de la carpeta de configs
+        # Según tu 'ls', están en sam2/configs/sam2.1/ dentro de Grounded-SAM-2
+        CONFIG_DIR = os.path.join(MODULE_ROOT, "sam2/configs/sam2.1")
+        CONFIG_NAME = "sam2.1_hiera_l" # Sin el .yaml
+
+        from hydra import initialize_config_dir, compose
+
+        try:
+            # 1. Reiniciamos Hydra apuntando a tu carpeta real de Documentos
+            import hydra
+            hydra.core.global_hydra.GlobalHydra.instance().clear()
+            
+            with initialize_config_dir(config_dir=CONFIG_DIR, job_name="sam2"):
+                # Cargamos la arquitectura
+                self.sam2_model = build_sam2(CONFIG_NAME, None, device=self.device)
+            
+            # 2. Carga de pesos manual con strict=False (para ignorar lo de video)
+            sd = torch.load(CHECKPOINT, map_location=self.device)
+            if "model" in sd: sd = sd["model"]
+            
+            self.sam2_model.load_state_dict(sd, strict=False)
+            print("✅ SAM 2.1 cargado con éxito forzando ruta de configuración.")
+
+        except Exception as e:
+            print(f"❌ Falló la carga manual: {e}")
+            # Último recurso: intentar el nombre que Hydra espera internamente
+            self.sam2_model = build_sam2("sam2.1_hiera_l.yaml", CHECKPOINT, device=self.device)
+
         self.sam2_predictor = SAM2ImagePredictor(self.sam2_model)
 
     def extraer_cajas_crudas_de_imagen(self, frame_bgr, class_config):
@@ -118,22 +155,33 @@ class GroundingDINOMotor:
             
         return vector_limpio
 
-    def extraer_mascaras_sam2(self, frame_bgr, cajas_filtradas_xyxy):
+    def extraer_mascaras_sam2(self, frame_bgr, cajas_filtradas_xyxy, puntos_hibridos=None, etiquetas_puntos=None):
         if len(cajas_filtradas_xyxy) == 0: 
             return []
             
         frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
         
+        # 🛡️ Conversión de tensores híbridos con blindaje de dimensionalidad nula
+        input_boxes = np.array(cajas_filtradas_xyxy)
+        
+        # Solo inyectamos puntos si la lista existe y NO está vacía
+        if puntos_hibridos and len(puntos_hibridos) > 0:
+            input_points = np.array(puntos_hibridos)
+            input_labels = np.array(etiquetas_puntos)
+        else:
+            input_points = None
+            input_labels = None
+        
         # 🛡️ AISLAMIENTO DE PRECISIÓN: Encendemos BFloat16 SOLO para SAM 2
         with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
             self.sam2_predictor.set_image(frame_rgb)
-            input_boxes = np.array(cajas_filtradas_xyxy)
             
             masks, _, _ = self.sam2_predictor.predict(
-                point_coords=None,
-                point_labels=None,
+                point_coords=input_points,
+                point_labels=input_labels,
                 box=input_boxes,
                 multimask_output=False, 
             )
             
         return masks
+        
