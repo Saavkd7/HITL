@@ -1,4 +1,3 @@
-
 import os
 import cv2
 import json
@@ -8,10 +7,9 @@ import sys
 import torch 
 from pathlib import Path
 
-## ==========================================
-# 1. BACKEND CONFIGURATION (Grounded-SAM-2)
 # ==========================================
-# Definimos la ruta exacta donde me dijiste que está el archivo
+# 1. BACKEND CONFIGURATION
+# ==========================================
 BACKEND_FOLDER = "/home/kevin/Documents/Grounded-SAM-2"
 
 if os.path.exists(BACKEND_FOLDER):
@@ -23,11 +21,9 @@ else:
 
 try: 
     import new as backend_dino
-    print("🚀 Backend 'new.py' cargado exitosamente desde Grounded-SAM-2")
+    print("🚀 Backend 'new.py' cargado exitosamente.")
 except ImportError as e: 
-    print(f"❌ ERROR: No se pudo importar 'new'. ¿El archivo se llama exactamente 'new.py'?")
-    print(f"Detalle del error: {e}")
-    sys.exit()
+    sys.exit(f"❌ ERROR: No se pudo importar 'new'. Detalle: {e}")
 
 # ==========================================
 # 2. DATA STRUCTURE
@@ -66,32 +62,53 @@ class ZeroLatencyCalibrator:
         self.engine, self.config, self.cache = engine, config, []
 
     def _extraer_frames_kmeans(self, video_path, k):
+        """
+        🚀 MUESTREO POR CUBETAS DE ENERGÍA (Sustituye al K-Means)
+        Incluye monitoreo visual de extracciones [VRAM SECURE].
+        """
         cap = cv2.VideoCapture(video_path)
-        stride = max(1, int(cap.get(cv2.CAP_PROP_FPS))) 
-        valid_frames, features = [], []
-        for idx in range(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)), stride):
-            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
-            ret, frame = cap.read()
-            if not ret: continue
-            valid_frames.append(frame)
-            hist = cv2.calcHist([cv2.cvtColor(cv2.resize(frame, (128, 128)), cv2.COLOR_BGR2HSV)], [0, 1], None, [16, 16], [0, 180, 0, 256])
-            cv2.normalize(hist, hist, alpha=0, beta=1, norm_type=cv2.NORM_MINMAX)
-            features.append(hist.flatten())
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        tamanio_cubeta = total_frames // k
+        
+        seleccion_final_imgs = []
+        vectores_referencia = []
+        contador_anclas = 0 # 🛡️ Inicializamos el contador de extracciones
+
+        print(f"Sampling video in {k} buckets (MAX-ENERGY SELECTION)...")
+        for i in range(k):
+            inicio, fin = i * tamanio_cubeta, (i + 1) * tamanio_cubeta
+            max_score, best_frame, best_vec = -1, None, None
+            
+            # Saltos de 30 frames para balancear velocidad y precisión
+            for idx in range(inicio, fin, 30):
+                cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+                ret, frame = cap.read()
+                if not ret: continue
+                
+                # Filtro de Entropía (Evita procesar basura visual)
+                if cv2.mean(frame)[0] < 20 or np.var(frame) < 200: continue
+                
+                # Extracción del embedding
+                vec = self.engine.extraer_embedding_semantico(frame, self.config.class_config)
+                energia = np.linalg.norm(vec)
+                
+                # 🛡️ ACTUALIZACIÓN DEL LOG: Se muestra cada 50 extracciones de la GPU
+                contador_anclas += 1
+                if contador_anclas % 50 == 0:
+                    print(f"   [VRAM SECURE] Extracted {contador_anclas} TIGHT FUSION anchors...")
+                
+                if energia > max_score:
+                    max_score, best_frame, best_vec = energia, frame.copy(), vec
+            
+            if best_frame is not None:
+                seleccion_final_imgs.append(best_frame)
+                vectores_referencia.append(best_vec.tolist())
+
         cap.release()
         
-        if len(valid_frames) <= k * 2: return valid_frames
-        features_np = np.float32(features)
-        _, labels, centers = cv2.kmeans(features_np, k, None, (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 100, 0.2), 10, cv2.KMEANS_PP_CENTERS)
-        seleccion_final_imgs = []
-        labels_flat = labels.flatten()
+        # 🛡️ SINCRONIZACIÓN CON ACTIVE LABELER
+        self.config.centroids = vectores_referencia
         
-        for i in range(k):
-            indices = np.where(labels_flat == i)[0]
-            if len(indices) > 0:
-                dist = np.linalg.norm(features_np[indices] - centers[i], axis=1)
-                seleccion_final_imgs.append(valid_frames[indices[np.argmin(dist)]])
-                if np.argmax(dist) != np.argmin(dist): seleccion_final_imgs.append(valid_frames[indices[np.argmax(dist)]])
-
         return seleccion_final_imgs
 
     def ejecutar(self, video_path, k=5):
@@ -114,6 +131,7 @@ class ZeroLatencyCalibrator:
             cajas_para_sam = []
             colores_para_sam = []
             nombres_para_sam = []
+            clases_para_sam = [] # 🛡️ NUEVO: Necesitamos rastrear qué clase es cada caja para aplicar su solidez
             
             for cls_id in lista_clases:
                 cfg = self.config.class_config[cls_id]
@@ -133,34 +151,55 @@ class ZeroLatencyCalibrator:
                         colores_para_sam.append(color)
                         prefix = ">> " if cls_id == active_cls_id else ""
                         nombres_para_sam.append(f"{prefix}{cfg['names'][0]}")
+                        clases_para_sam.append(cls_id)
                         total_detectados += 1
             
-            # 🎨 PINTAR CON SAM 2
+            # 🎨 PINTAR CON SAM 2 PURE-BOX
             if cajas_para_sam:
-                mascaras = self.engine.extraer_mascaras_sam2(data["frame"], cajas_para_sam)
+                mascaras = self.engine.extraer_mascaras_sam2(data["frame"], cajas_para_sam, clases_para_sam)
                 overlay = img.copy()
                 for i, mascara in enumerate(mascaras):
+                    cls_target = clases_para_sam[i]
+                    cfg_clase = self.config.class_config[cls_target]
+                    limite_solidez = cfg_clase.get("max_solidity", 1.0) # Si no tiene (ej. coches), es 1.0
+                    
                     m = mascara[0] if mascara.ndim == 3 else mascara
                     color = colores_para_sam[i]
-                    overlay[m.astype(bool)] = color
-                    # Dibujar contorno sutil
+                    
                     contornos, _ = cv2.findContours(m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                     if contornos:
                         cnt_mayor = max(contornos, key=cv2.contourArea)
+                        
+                        # 🛡️ CÁLCULO DE SOLIDEZ EN VIVO
+                        area_real = cv2.contourArea(cnt_mayor)
+                        hull = cv2.convexHull(cnt_mayor)
+                        hull_area = cv2.contourArea(hull)
+                        solidez_live = (area_real / hull_area) if hull_area > 0 else 1.0
+                        
+                        # EL ESCUDO: Si es demasiado rectangular, lo saltamos
+                        if solidez_live > limite_solidez:
+                            continue
+                        
+                        overlay[m.astype(bool)] = color
                         cv2.drawContours(img, [cnt_mayor], -1, color, 2)
                         x, y, _, _ = cv2.boundingRect(cnt_mayor)
-                        cv2.putText(img, nombres_para_sam[i], (x, max(y - 5, 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+                        # Agregamos la solidez al texto para que la veas en pantalla
+                        cv2.putText(img, f"{nombres_para_sam[i]} (Sol: {solidez_live:.2f})", (x, max(y - 5, 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
                 
                 img = cv2.addWeighted(overlay, 0.4, img, 0.6, 0)
             
-            # PANEL DE CONTROLES
-            panel = np.zeros((250, 600, 3), dtype=np.uint8)
+            # PANEL DE CONTROLES (Agrandado a 280px para que quepa la Solidez)
+            panel = np.zeros((280, 600, 3), dtype=np.uint8)
             cfg = self.config.class_config[active_cls_id]
+            
+            solidez_str = f"{cfg.get('max_solidity', 1.0):.2f}" if "max_solidity" in cfg else "N/A"
+            
             cv2.putText(panel, f"Frame: {frame_idx+1}/{len(self.cache)} | Dets: {total_detectados}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
             cv2.putText(panel, f"FOCUS: [{cfg['names'][0].upper()}] (TAB)", (10, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.7, PALETA_COLORES[active_cls_id % len(PALETA_COLORES)], 2)
             cv2.putText(panel, f"  [W/S] CONF: {cfg['conf']:.2f} | [E/D] NMS: {cfg['nms']:.2f}", (10, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 1)
             cv2.putText(panel, f"  [R/F] MAX AREA: {cfg['max_area']:.2f}", (10, 140), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 1)
             cv2.putText(panel, f"  [T/G] MIN Y: {cfg['min_y']:.2f} | [Y/H] MAX Y: {cfg['max_y']:.2f}", (10, 170), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 1)
+            cv2.putText(panel, f"  [U/J] MAX SOLIDEZ: {solidez_str}", (10, 210), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (100, 200, 255), 2)
             
             cv2.imshow("Omnipotent Physics Calibrator - VISOR", cv2.resize(img, (1280, 720)))
             cv2.imshow("Omnipotent Physics Calibrator - CONTROLES", panel)
@@ -177,6 +216,10 @@ class ZeroLatencyCalibrator:
             elif k == ord('g'): cfg["min_y"] = max(0.00, cfg["min_y"] - 0.05)
             elif k == ord('y'): cfg["max_y"] = min(1.00, cfg["max_y"] + 0.05)
             elif k == ord('h'): cfg["max_y"] = max(0.00, cfg["max_y"] - 0.05)
+            elif k == ord('u'): 
+                if "max_solidity" in cfg: cfg["max_solidity"] = min(1.00, cfg["max_solidity"] + 0.02)
+            elif k == ord('j'): 
+                if "max_solidity" in cfg: cfg["max_solidity"] = max(0.01, cfg["max_solidity"] - 0.02)
             elif k in [83, ord('l')]: frame_idx = (frame_idx + 1) % len(self.cache)
             elif k in [81, ord('j')]: frame_idx = (frame_idx - 1) % len(self.cache)
             elif k == 13 or k in [ord('q'), ord('Q')]: break
@@ -184,7 +227,25 @@ class ZeroLatencyCalibrator:
         return self.config
 
 # ==========================================
-# 4. THE ORCHESTRATOR (Dataset Factory)
+# 4. THE GUARDIAN (Active Labeler)
+# ==========================================
+class ActiveLabeler:
+    def __init__(self, profile_json_path, engine, confidence_threshold=0.85):
+        self.engine = engine
+        self.threshold = confidence_threshold
+        with open(profile_json_path, 'r') as f:
+            data = json.load(f)
+        self.centroids = np.array(data.get("centroids", []))
+        self.class_config = data.get("class_config", {})
+
+    def evaluar_frame(self, frame) -> bool:
+        if len(self.centroids) == 0: return True 
+        frame_features = self.engine.extraer_embedding_semantico(frame, self.class_config)
+        distances = np.linalg.norm(self.centroids - frame_features, axis=1)
+        return np.min(distances) <= self.threshold 
+
+# ==========================================
+# 5. THE ORCHESTRATOR (Dataset Factory)
 # ==========================================
 class FrameworkOrchestrator:
     def __init__(self, video_path, frames_dir, dataset_dir):
@@ -203,6 +264,8 @@ class FrameworkOrchestrator:
             config_final.save(json_path)
             
         print("\n🧠 STARTING PHASE 2: INSTANCE SEGMENTATION EXPORT...")
+        labeler = ActiveLabeler(json_path, self.dino, confidence_threshold=0.85)
+        
         os.makedirs(os.path.join(self.dd, "labels"), exist_ok=True)
         os.makedirs(os.path.join(self.dd, "annotated"), exist_ok=True)
 
@@ -217,64 +280,80 @@ class FrameworkOrchestrator:
             if frame_idx_real % stride != 0:
                 frame_idx_real += 1; continue
                 
-            b_norm, scores, c_ids = self.dino.extraer_cajas_crudas_de_imagen(frame, config_final.class_config)
+            if labeler.evaluar_frame(frame):
+                b_norm, scores, c_ids = self.dino.extraer_cajas_crudas_de_imagen(frame, config_final.class_config)
 
-            if len(b_norm) > 0:
-                h, w = frame.shape[:2]
-                b_abs = np.array([[int((xc-bw/2)*w), int((yc-bh/2)*h), int(bw*w), int(bh*h)] for xc, yc, bw, bh in b_norm])
-                
-                cajas_sam, clases_sam = [], []
-                
-                for cls_id_str, cfg in config_final.class_config.items():
-                    cls_id = int(cls_id_str)
-                    areas = (b_norm[:, 2] * b_norm[:, 3]) 
-                    y_cents = b_norm[:, 1]                
+                if len(b_norm) > 0:
+                    h, w = frame.shape[:2]
+                    b_abs = np.array([[int((xc-bw/2)*w), int((yc-bh/2)*h), int(bw*w), int(bh*h)] for xc, yc, bw, bh in b_norm])
                     
-                    mask = (c_ids == cls_id) & (scores >= cfg["conf"]) & (areas <= cfg["max_area"]) & (y_cents >= cfg["min_y"]) & (y_cents <= cfg["max_y"])
-                    c_boxes_abs, c_scores = b_abs[mask], scores[mask] 
+                    cajas_sam, clases_sam = [], []
                     
-                    indices = cv2.dnn.NMSBoxes(bboxes=c_boxes_abs.tolist(), scores=c_scores.tolist(), score_threshold=cfg["conf"], nms_threshold=cfg["nms"])
-                    
-                    if len(indices) > 0:
-                        for idx in indices.flatten():
-                            bx, by, bw_b, bh_b = c_boxes_abs[idx]
-                            x1, y1, x2, y2 = bx, by, bx + bw_b, by + bh_b
-                            cajas_sam.append([x1, y1, x2, y2])
-                            clases_sam.append(cls_id)
-
-                if cajas_sam:
-                    mascaras = self.dino.extraer_mascaras_sam2(frame, cajas_sam)
-                    yolo_lines = []
-                    annotated_frame, overlay = frame.copy(), frame.copy()
-                    
-                    for i, mascara in enumerate(mascaras):
-                        cls_target = clases_sam[i]
-                        m = mascara[0]
-                        color = PALETA_COLORES[cls_target % len(PALETA_COLORES)]
-                        overlay[m.astype(bool)] = color
+                    for cls_id_str, cfg in config_final.class_config.items():
+                        cls_id = int(cls_id_str)
+                        areas = (b_norm[:, 2] * b_norm[:, 3]) 
+                        y_cents = b_norm[:, 1]                
                         
-                        contornos, _ = cv2.findContours(m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                        if contornos:
-                            cnt_mayor = max(contornos, key=cv2.contourArea)
-                            # Exportar polígono solo si tiene buen tamaño
-                            if cv2.contourArea(cnt_mayor) > 300: 
-                                cnt_flat = cnt_mayor.flatten().astype(float)
-                                cnt_flat[0::2] /= w # Normalizar X
-                                cnt_flat[1::2] /= h # Normalizar Y
-                                coords_str = " ".join([f"{val:.6f}" for val in cnt_flat])
-                                yolo_lines.append(f"{cls_target} {coords_str}")
-                                cv2.drawContours(annotated_frame, [cnt_mayor], -1, color, 2)
-                                
-                    annotated_frame = cv2.addWeighted(overlay, 0.4, annotated_frame, 0.6, 0)
-                    
-                    if yolo_lines:
-                        with open(os.path.join(self.dd, "labels", f"frame_{dataset_id:06d}.txt"), "w") as f_txt:
-                            f_txt.write("\n".join(yolo_lines))
-                        cv2.imwrite(os.path.join(self.dd, f"frame_{dataset_id:06d}.jpg"), frame)
-                        cv2.imwrite(os.path.join(self.dd, "annotated", f"frame_{dataset_id:06d}_viz.jpg"), annotated_frame)
-                        print(f"[AUTO] Frame {frame_idx_real}/{total_frames} -> Generados {len(yolo_lines)} Polígonos de Segmentación.")
-                        dataset_id += 1 
+                        mask = (c_ids == cls_id) & (scores >= cfg["conf"]) & (areas <= cfg["max_area"]) & (y_cents >= cfg["min_y"]) & (y_cents <= cfg["max_y"])
+                        c_boxes_abs, c_scores = b_abs[mask], scores[mask] 
+                        
+                        indices = cv2.dnn.NMSBoxes(bboxes=c_boxes_abs.tolist(), scores=c_scores.tolist(), score_threshold=cfg["conf"], nms_threshold=cfg["nms"])
+                        
+                        if len(indices) > 0:
+                            for idx in indices.flatten():
+                                bx, by, bw_b, bh_b = c_boxes_abs[idx]
+                                x1, y1, x2, y2 = bx, by, bx + bw_b, by + bh_b
+                                cajas_sam.append([x1, y1, x2, y2])
+                                clases_sam.append(cls_id)
 
+                    if cajas_sam:
+                        mascaras = self.dino.extraer_mascaras_sam2(frame, cajas_sam, clases_sam)
+                        yolo_lines = []
+                        annotated_frame, overlay = frame.copy(), frame.copy()
+                        
+                        for i, mascara in enumerate(mascaras):
+                            cls_target = clases_sam[i]
+                            cfg_clase = config_final.class_config[str(cls_target) if str(cls_target) in config_final.class_config else cls_target]
+                            limite_solidez = cfg_clase.get("max_solidity", 1.0)
+
+                            m = mascara[0]
+                            color = PALETA_COLORES[cls_target % len(PALETA_COLORES)]
+                            
+                            contornos, _ = cv2.findContours(m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                            if contornos:
+                                cnt_mayor = max(contornos, key=cv2.contourArea)
+                                
+                                # 🛡️ EL ESCUDO EN PRODUCCIÓN
+                                area_real = cv2.contourArea(cnt_mayor)
+                                hull = cv2.convexHull(cnt_mayor)
+                                hull_area = cv2.contourArea(hull)
+                                solidez = (area_real / hull_area) if hull_area > 0 else 1.0
+
+                                if solidez > limite_solidez:
+                                    continue # Destruye el charco cuadrado falso
+
+                                if area_real > 300: 
+                                    overlay[m.astype(bool)] = color
+                                    cnt_flat = cnt_mayor.flatten().astype(float)
+                                    cnt_flat[0::2] /= w 
+                                    cnt_flat[1::2] /= h 
+                                    coords_str = " ".join([f"{val:.6f}" for val in cnt_flat])
+                                    yolo_lines.append(f"{cls_target} {coords_str}")
+                                    cv2.drawContours(annotated_frame, [cnt_mayor], -1, color, 2)
+                                    
+                        annotated_frame = cv2.addWeighted(overlay, 0.4, annotated_frame, 0.6, 0)
+                        
+                        if yolo_lines:
+                            with open(os.path.join(self.dd, "labels", f"framek_{dataset_id:06d}.txt"), "w") as f_txt:
+                                f_txt.write("\n".join(yolo_lines))
+                            cv2.imwrite(os.path.join(self.dd, f"framek_{dataset_id:06d}.jpg"), frame)
+                            cv2.imwrite(os.path.join(self.dd, "annotated", f"framek_{dataset_id:06d}_viz.jpg"), annotated_frame)
+                            print(f"[AUTO] Frame {frame_idx_real}/{total_frames} -> ID {dataset_id:06d} ({len(yolo_lines)} Polygons).")
+                            dataset_id += 1 
+                else:
+                    print(f"[SKIP] Frame {frame_idx_real}/{total_frames} - No objects.")            
+            else:
+                print(f"[SKIP] Frame {frame_idx_real}/{total_frames} - Similarity Bypass.")
             frame_idx_real += 1
 
         cap.release()
