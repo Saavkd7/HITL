@@ -1,5 +1,5 @@
 # ==========================================
-# new.py (Refactorizado para Docker)
+# new.py (Refactorizado para Docker + Water Score)
 # ==========================================
 import os
 import cv2
@@ -17,7 +17,7 @@ import hydra
 from hydra import initialize_config_dir
 
 DEFAULT_CLASS_CONFIG = {
-   0: {
+    0: {
         "names": ["person", "pedestrian"],
         "conf": 0.25, "nms": 0.40, "max_area": 0.30, "min_y": 0.0, "max_y": 1.0
     },
@@ -27,66 +27,15 @@ DEFAULT_CLASS_CONFIG = {
     },
     
     2: {
-        # 💧 LÉXICO PLANO: Eliminamos palabras que activen volumen (humo/ropa)
         "names": ["transparent water on ground", "shallow water puddle", "wet street puddle"],
-        
-        "conf": 0.35,       # Bajamos un poco para que no ignore los charcos reales
+        "conf": 0.25,       # Balance empírico
         "nms": 0.30, 
-        "max_area": 0.15,   # Un charco real NO es el 100% de la calle.
-        "min_y": 0.65,      # 🛡️ BLOQUEO RADICAL: El agua no vuela. Solo mira el tercio inferior.
+        "max_area": 0.35,   # Aumentado para charcos grandes
+        "min_y": 0.30,      # 🛡️ CRÍTICO: Bajado de 0.65 a 0.30. Permite detectar agua en el centro.
         "max_y": 1.0, 
-        
-        # 🛡️ POR QUÉ DEBES USAR ESTO:
-        # En la imagen 36fe41, el hombre es una columna vertical (Solidez 0.90).
-        # El asfalto es un trapecio (Solidez 0.95).
-        # El agua es una mancha (Solidez 0.50). 
-        # Si pones 0.70, el hombre y el asfalto mueren. El agua vive.
-        "max_solidity": 0.70 
-    },
-    
-    
-    ###potencial para prubea
-    #2: {
-    #    # 💧 EXCLUSIÓN LÉXICA: Solo volumen físico, cero contexto de carretera.
-    #    # "Deep standing liquid" obliga a DINO a buscar masa, no solo brillo.
-    #    "names": ["deep standing liquid", "pool of liquid water", "flooded water mass"],
-    #    
-    #    "conf": 0.45,       # 🛡️ Sube a 0.45. Es preferible no detectar nada que detectar asfalto.
-    #    "nms": 0.30, 
-    #    "max_area": 0.10,   # 🛡️ UN CHARCO NO ES EL 100% DEL MUNDO. Baja esto a 0.10 (10%).
-    #    "min_y": 0.60,      # 🛡️ El agua está en el suelo. Ignora el 60% superior (humo y letreros fuera).
-    #    "max_y": 1.0, 
-    #    
-    #    # 🛡️ EL ESCUDO DEFINITIVO:
-    #    # El asfalto mojado es una forma sólida (Rectángulo/Trapecio).
-    #    # El agua real tiene bordes "rotos" y orgánicos.
-    #    "max_solidity": 0.68 
-    #},
-    
-    
-    ###bueno pero no tanto
-    
-    #2: {
-        # 💧 SOLO ANOMALÍAS ESPECULARES: Ignoramos la palabra "carretera" para evitar el asfalto.
-    #    "names": ["water puddle with reflection", "mirror-like standing water", "isolated pool of water"],
-    #    "conf": 0.40,      # 🛡️ Subimos el listón: si no está seguro, que no lo pinte.
-    #    "nms": 0.30, 
-    #    "max_area": 0.15,  # 🛡️ Un charco real no ocupa el 40% del POV. Reducimos a 15%.
-    #    "min_y": 0.40, "max_y": 1.0, 
-    #    "max_solidity": 0.75 # 🛡️ El asfalto es muy sólido (0.90+). El agua es irregular (<0.75).
-
-
-
-	#podria ser
-    #}
-#    2: {
-#        "names": ["reflective standing water", "liquid puddle", "flooded road surface"],
-#        "conf": 0.22, "nms": 0.40, "max_area": 0.40, "min_y": 0.40, "max_y": 1.0, 
-#        "max_solidity": 0.82
-#    }
+        "max_solidity": 0.85 # Relajado para permitir morfologías complejas
+    }
 }
-
-
 
 class GroundingDINOMotor:
     def __init__(self):
@@ -108,14 +57,13 @@ class GroundingDINOMotor:
         self.model.eval()
 
         # --- [RESTAURACIÓN] PIPELINE DE TRANSFORMACIÓN ---
-        # Este es el que te daba el AttributeError
         self.transform_pipeline = T.Compose([
             T.RandomResize([800], max_size=1333), 
             T.ToTensor(),
             T.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
         ])
 
-        # 3. Inicialización de SAM 2 (Tu código actual)
+        # 3. Inicialización de SAM 2
         print(f"--> [MOTOR] Inicializando Pintor (SAM 2) en {self.device.upper()}.")
         hydra.core.global_hydra.GlobalHydra.instance().clear()
         with initialize_config_dir(config_dir=CONFIG_DIR, job_name="sam2"):
@@ -166,7 +114,7 @@ class GroundingDINOMotor:
         return np.array(out_boxes), np.array(out_scores), np.array(out_class_ids)
 
     def extraer_embedding_semantico(self, frame_bgr, class_config):
-        """🚀 HUELLA DIGITAL (Restaurado): Necesario para el ActiveLabeler."""
+        """🚀 HUELLA DIGITAL: Necesario para el ActiveLabeler."""
         frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
         image_source = Image.fromarray(frame_rgb)
         image_tensor, _ = self.transform_pipeline(image_source, None)
@@ -198,21 +146,6 @@ class GroundingDINOMotor:
         resultados_mascaras = []
 
         with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
-        
-            #for i, box in enumerate(cajas_xyxy):
-            #    cls_id = int(class_ids[i])
-            #    if cls_id in [0, 1]:
-            #        mask, _, _ = self.sam2_predictor.predict(
-            #            point_coords=None, point_labels=None,
-            #            box=np.array([box]), multimask_output=False
-            #        )
-            #    else:
-            #        cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
-            #        mask, _, _ = self.sam2_predictor.predict(
-            #            point_coords=np.array([[cx, cy]]), point_labels=np.array([1]),
-            #            box=None, multimask_output=False
-            #        )
-            #    resultados_mascaras.append(mask)
             for i, box in enumerate(cajas_xyxy):
                 cls_id = int(class_ids[i])
                 
@@ -230,4 +163,31 @@ class GroundingDINOMotor:
                     )
                 resultados_mascaras.append(mask)
         return resultados_mascaras
-        #return resultados_mascaras
+
+    def calcular_score_visual_agua(self, frame_bgr: np.ndarray, box_xyxy: list) -> float:
+        """
+        🚀 FUSION SCORE: Evalúa qué tan 'acuosa' es una región usando propiedades visuales puras.
+        Retorna score en [0, 1]. Se usa en fusion con el score de DINO.
+        """
+        x1, y1, x2, y2 = [int(v) for v in box_xyxy]
+        h, w = frame_bgr.shape[:2]
+        x1, y1 = max(0, x1), max(0, y1)
+        x2, y2 = min(w, x2), min(h, y2)
+
+        roi = frame_bgr[y1:y2, x1:x2]
+        if roi.size == 0:
+            return 0.0
+
+        gray_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        score_textura = max(0.0, 1.0 - float(np.std(gray_roi)) / 50.0)
+
+        hsv_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        v_mean = float(np.mean(hsv_roi[:, :, 2])) / 255.0
+        s_mean = float(np.mean(hsv_roi[:, :, 1])) / 255.0
+        score_reflectividad = v_mean * (1.0 - s_mean)
+
+        std_color = float(np.mean([np.std(roi[:, :, c]) for c in range(3)]))
+        score_uniformidad = max(0.0, 1.0 - std_color / 60.0)
+
+        score_total = (score_textura + score_reflectividad + score_uniformidad) / 3.0
+        return float(np.clip(score_total, 0.0, 1.0))

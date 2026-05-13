@@ -1,5 +1,5 @@
 #==========================================
-# Framework.py (Refactorizado para Docker - Híbrido Video/Imágenes)
+# Framework.py (Refactorizado para Docker - Híbrido Video/Imágenes + Visual Proposer)
 # ==========================================
 import os
 import cv2
@@ -9,6 +9,9 @@ from dataclasses import dataclass, field
 import sys
 import torch 
 from pathlib import Path
+
+# ── IMPORTAR MÓDULO VISUAL ──
+from water_proposer import WaterVisualProposer, WaterScoreFusion
 
 try: 
     import new as backend_dino
@@ -53,10 +56,7 @@ class ZeroLatencyCalibrator:
         self.engine, self.config, self.cache = engine, config, []
 
     def _extraer_frames_kmeans(self, source_path, k):
-        """
-        🚀 Sampling Energy cubics (Sustituye al K-Means)
-        Support wheter videos or folders.
-        """
+        """🚀 Sampling Energy cubics (Sustituye al K-Means)"""
         seleccion_final_imgs = []
         vectores_referencia = []
         contador_anclas = 0 
@@ -99,7 +99,7 @@ class ZeroLatencyCalibrator:
                 
                 contador_anclas += 1
                 if contador_anclas % 50 == 0:
-                    print(f"   [VRAM SECURE] Extracted {anchor_counter} TIGHT FUSION anchors...")
+                    print(f"   [VRAM SECURE] Extracted {contador_anclas} TIGHT FUSION anchors...")
                 
                 if energia > max_score:
                     max_score, best_frame, best_vec = energia, frame.copy(), vec
@@ -251,6 +251,11 @@ class FrameworkOrchestrator:
         self.dino = backend_dino.GroundingDINOMotor()
         self.base_config = ConfigPerfil(video_path=self.vp) 
 
+        # ── INICIALIZAR DETECTOR VISUAL DE AGUA ──
+        self.water_proposer = WaterVisualProposer()
+        self.water_fusion   = WaterScoreFusion()
+        self.WATER_CLASS_ID = 2
+
     def start_pipeline(self):
         print("="*60)
         print(f"{'🚀 PURE BOX-TO-MASK PIPELINE':^60}")
@@ -284,6 +289,7 @@ class FrameworkOrchestrator:
             stride = max(1, int(cap.get(cv2.CAP_PROP_FPS) * 0.5)) 
             
         frame_idx_real, dataset_id = 0, 0     
+        frame_anterior = None # ── Control de flujo óptico ──
         
         while frame_idx_real < total_frames:
             if es_carpeta:
@@ -299,28 +305,55 @@ class FrameworkOrchestrator:
             if labeler.evaluar_frame(frame):
                 b_norm, scores, c_ids = self.dino.extraer_cajas_crudas_de_imagen(frame, config_final.class_config)
 
-                if len(b_norm) > 0:
+               # ── PROPUESTAS VISUALES INDEPENDIENTES (Agua) ──
+                boxes_visuales_agua = self.water_proposer.proponer(frame)
+                
+                # 🛡️ STRICT PROTOCOL: Bloquear flujo óptico en imágenes estáticas.
+                # Evita el cálculo O(N^2) de Farneback si no hay continuidad temporal.
+                if (not es_carpeta) and (frame_anterior is not None):
+                    boxes_flow, flow_score = self.water_proposer.proponer_con_flujo(frame, frame_anterior)
+                else:
+                    boxes_flow, flow_score = [], 0.0
+
+                if len(b_norm) > 0 or boxes_visuales_agua or boxes_flow:
                     h, w = frame.shape[:2]
-                    b_abs = np.array([[int((xc-bw/2)*w), int((yc-bh/2)*h), int(bw*w), int(bh*h)] for xc, yc, bw, bh in b_norm])
-                    
                     cajas_sam, clases_sam = [], []
                     
-                    for cls_id_str, cfg in config_final.class_config.items():
-                        cls_id = int(cls_id_str)
-                        areas = (b_norm[:, 2] * b_norm[:, 3]) 
-                        y_cents = b_norm[:, 1]                
+                    if len(b_norm) > 0:
+                        b_abs = np.array([[int((xc-bw/2)*w), int((yc-bh/2)*h), int(bw*w), int(bh*h)] for xc, yc, bw, bh in b_norm])
                         
-                        mask = (c_ids == cls_id) & (scores >= cfg["conf"]) & (areas <= cfg["max_area"]) & (y_cents >= cfg["min_y"]) & (y_cents <= cfg["max_y"])
-                        c_boxes_abs, c_scores = b_abs[mask], scores[mask] 
-                        
-                        indices = cv2.dnn.NMSBoxes(bboxes=c_boxes_abs.tolist(), scores=c_scores.tolist(), score_threshold=cfg["conf"], nms_threshold=cfg["nms"])
-                        
-                        if len(indices) > 0:
-                            for idx in indices.flatten():
-                                bx, by, bw_b, bh_b = c_boxes_abs[idx]
-                                x1, y1, x2, y2 = bx, by, bx + bw_b, by + bh_b
-                                cajas_sam.append([x1, y1, x2, y2])
-                                clases_sam.append(cls_id)
+                        for cls_id_str, cfg in config_final.class_config.items():
+                            cls_id = int(cls_id_str)
+                            areas = (b_norm[:, 2] * b_norm[:, 3]) 
+                            y_cents = b_norm[:, 1]                
+                            
+                            mask = (c_ids == cls_id) & (scores >= cfg["conf"]) & (areas <= cfg["max_area"]) & (y_cents >= cfg["min_y"]) & (y_cents <= cfg["max_y"])
+                            c_boxes_abs, c_scores = b_abs[mask], scores[mask] 
+                            
+                            indices = cv2.dnn.NMSBoxes(bboxes=c_boxes_abs.tolist(), scores=c_scores.tolist(), score_threshold=cfg["conf"], nms_threshold=cfg["nms"])
+                            
+                            if len(indices) > 0:
+                                for idx in indices.flatten():
+                                    bx, by, bw_b, bh_b = c_boxes_abs[idx]
+                                    x1, y1, x2, y2 = bx, by, bx + bw_b, by + bh_b
+                                    
+                                    # ── FUSION SCORE PARA DINO (Filtrado de Falsos Positivos) ──
+                                    if cls_id == self.WATER_CLASS_ID:
+                                        score_visual = self.dino.calcular_score_visual_agua(frame, [x1,y1,x2,y2])
+                                        score_fusionado = self.water_fusion.calcular(float(c_scores[idx]), score_visual, flow_score)
+                                        if score_fusionado < self.water_fusion.cfg.fusion_threshold:
+                                            continue # Descarta el asfalto que DINO confundió con agua
+                                            
+                                    cajas_sam.append([x1, y1, x2, y2])
+                                    clases_sam.append(cls_id)
+
+                    # ── VISUAL RESCUE (Recuperación de Falsos Negativos de DINO) ──
+                    for vbox in boxes_visuales_agua + boxes_flow:
+                        score_visual = self.dino.calcular_score_visual_agua(frame, vbox)
+                        score_fusionado = self.water_fusion.calcular(0.0, score_visual, flow_score) # DINO = 0.0
+                        if score_fusionado >= self.water_fusion.cfg.fusion_threshold:
+                            cajas_sam.append(vbox)
+                            clases_sam.append(self.WATER_CLASS_ID)
 
                     if cajas_sam:
                         mascaras = self.dino.extraer_mascaras_sam2(frame, cajas_sam, clases_sam)
@@ -359,16 +392,19 @@ class FrameworkOrchestrator:
                         annotated_frame = cv2.addWeighted(overlay, 0.4, annotated_frame, 0.6, 0)
                         
                         if yolo_lines:
-                            with open(os.path.join(self.dd, "labels", f"frameC_{dataset_id:06d}.txt"), "w") as f_txt:
+                            with open(os.path.join(self.dd, "labels", f"frameX_{dataset_id:06d}.txt"), "w") as f_txt:
                                 f_txt.write("\n".join(yolo_lines))
-                            cv2.imwrite(os.path.join(self.dd, f"frameC_{dataset_id:06d}.jpg"), frame)
-                            cv2.imwrite(os.path.join(self.dd, "annotated", f"frameC_{dataset_id:06d}_viz.jpg"), annotated_frame)
+                            cv2.imwrite(os.path.join(self.dd, f"frameX_{dataset_id:06d}.jpg"), frame)
+                            cv2.imwrite(os.path.join(self.dd, "annotated", f"frameX_{dataset_id:06d}_viz.jpg"), annotated_frame)
                             print(f"[AUTO] Frame {frame_idx_real}/{total_frames} -> ID {dataset_id:06d} ({len(yolo_lines)} Polygons).")
                             dataset_id += 1 
                 else:
                     print(f"[SKIP] Frame {frame_idx_real}/{total_frames} - No objects.")            
             else:
                 print(f"[SKIP] Frame {frame_idx_real}/{total_frames} - Similarity Bypass.")
+            
+            # ── Preparar flujo óptico para el siguiente ciclo ──
+            frame_anterior = frame.copy()
             frame_idx_real += 1
 
         if not es_carpeta: cap.release()
