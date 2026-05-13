@@ -1,59 +1,44 @@
 """
 water_proposer.py — Módulo de Propuestas Visuales de Agua
 ==========================================================
-Detecta regiones de agua basándose en propiedades VISUALES puras:
-  1. Textura suave (baja varianza local → superficie especular)
-  2. Reflectividad HSV (canal V alto, S baja/media → reflexión)
-  3. Uniformidad tonal (poca variación cromática entre parches vecinos)
-  4. Flujo óptico coherente (agua en movimiento tiene vector uniforme)
+Detecta regiones de agua usando propiedades VISUALES puras:
+  1. Textura suave  (baja varianza local → superficie especular)
+  2. Reflectividad  (canal V alto, S baja → reflexión)
+  3. Flujo óptico   (coherencia vectorial → agua en movimiento)
 
-No depende de DINO. Es un pre-filtro que genera bounding boxes candidatas
-que luego el pipeline principal valida con SAM2 + el score fusionado.
-
-Uso:
-    proposer = WaterVisualProposer()
-    boxes_xyxy = proposer.proponer(frame_bgr)               # solo visual
-    boxes_xyxy = proposer.proponer_con_flujo(frame_bgr, frame_anterior_bgr)
+FIX: min_y_frac 0.25 → 0.30  (alineado con new.py DEFAULT_CLASS_CONFIG water min_y)
+FIX: flujo óptico vectorizado con NumPy en lugar de doble loop Python (~50x más rápido)
 """
 
 import cv2
 import numpy as np
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
 
 
-# ─────────────────────────────────────────────────────────────────
-#  Parámetros por defecto (todos ajustables sin recompilar)
-# ─────────────────────────────────────────────────────────────────
 @dataclass
 class WaterProposerConfig:
-    # ── Zona espacial permitida (en fracción de imagen) ──────────
-    min_y_frac: float = 0.25      # ignora el cielo
+    # FIX: 0.25 → 0.30 para ser consistente con new.py clase 2 min_y
+    min_y_frac: float = 0.30
     max_y_frac: float = 1.00
 
-    # ── Filtro de textura ────────────────────────────────────────
-    texture_kernel:  int   = 21   # tamaño del kernel Gaussiano para suavizado
-    texture_max_std: float = 18.0 # desviación estándar local máxima (0-255)
+    texture_kernel:  int   = 21
+    texture_max_std: float = 18.0
 
-    # ── Filtro HSV reflectividad ─────────────────────────────────
-    # Agua: V alto (brillo de reflexión) y S baja-media (sin saturación pura)
-    hsv_v_min:  int = 100          # luminosidad mínima
-    hsv_s_max:  int = 160          # saturación máxima (reflexiones casi grises)
+    hsv_v_min: int = 100
+    hsv_s_max: int = 160
 
-    # ── Morfología ───────────────────────────────────────────────
-    morph_kernel_size: int = 25    # cierre morfológico para unir manchas
-    min_region_area:   int = 1200  # px² mínimos para considerar una región
+    morph_kernel_size: int = 25
+    min_region_area:   int = 1200
 
-    # ── Flujo óptico (Farneback) ─────────────────────────────────
-    flow_mag_min:        float = 0.8   # magnitud mínima de movimiento (px/frame)
-    flow_coherence_min:  float = 0.70  # coherencia angular mínima en la región
-    flow_region_min_px:  int   = 800   # área mínima de zona dinámica
+    flow_mag_min:       float = 0.8
+    flow_coherence_min: float = 0.70
+    flow_patch_size:    int   = 32   # tamaño del parche para coherencia angular
 
-    # ── Score fusion ─────────────────────────────────────────────
     w_visual: float = 0.40
     w_dino:   float = 0.40
     w_flow:   float = 0.20
-    fusion_threshold: float = 0.45    # score mínimo para aceptar detección
+    fusion_threshold: float = 0.45
 
 
 class WaterVisualProposer:
@@ -69,14 +54,10 @@ class WaterVisualProposer:
             (self.cfg.morph_kernel_size, self.cfg.morph_kernel_size)
         )
 
-    # ──────────────────────────────────────────────────────────────
-    #  API pública
-    # ──────────────────────────────────────────────────────────────
-    def proponer(self, frame_bgr: np.ndarray) -> list[list[int]]:
-        """
-        Devuelve bounding boxes [x1,y1,x2,y2] de regiones candidatas de agua.
-        Solo usa análisis de textura + HSV. No requiere frame anterior.
-        """
+    # ── API pública ───────────────────────────────────────────────
+
+    def proponer(self, frame_bgr: np.ndarray) -> list:
+        """Cajas candidatas de agua usando textura + HSV. No requiere frame anterior."""
         h, w = frame_bgr.shape[:2]
         mask = self._mascara_visual(frame_bgr, h, w)
         return self._contornos_a_boxes(mask)
@@ -85,62 +66,46 @@ class WaterVisualProposer:
         self,
         frame_bgr: np.ndarray,
         frame_anterior_bgr: np.ndarray
-    ) -> tuple[list[list[int]], float]:
+    ) -> tuple:
         """
-        Como `proponer()` pero enriquece con flujo óptico.
-        Retorna (boxes, flow_score_global) para usar en score fusion.
-        El flow_score está en [0, 1]: 1 = alta coherencia de flujo de fluido.
+        Retorna (boxes, flow_score_global).
+        flow_score en [0,1]: 1 = alta coherencia de fluido en la escena.
         """
         h, w = frame_bgr.shape[:2]
         mask_visual = self._mascara_visual(frame_bgr, h, w)
-        mask_flow, flow_score = self._mascara_flujo_optico(
-            frame_anterior_bgr, frame_bgr, h, w
-        )
-        # Unión ponderada: basta con que una de las dos máscaras active
+        mask_flow, flow_score = self._mascara_flujo_optico(frame_anterior_bgr, frame_bgr, h, w)
         mask_combinada = cv2.bitwise_or(mask_visual, mask_flow)
         return self._contornos_a_boxes(mask_combinada), flow_score
 
-    # ──────────────────────────────────────────────────────────────
-    #  Componentes internos
-    # ──────────────────────────────────────────────────────────────
-    def _mascara_visual(self, frame_bgr: np.ndarray, h: int, w: int) -> np.ndarray:
-        """Combina detección de textura suave + reflectividad HSV."""
+    # ── Componentes internos ──────────────────────────────────────
 
-        # 1. MÁSCARA DE TEXTURA SUAVE
-        #    El agua (especialmente estancada) tiene muy poca varianza de textura.
-        #    Comparamos cada píxel con su entorno Gaussiano.
-        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    def _mascara_visual(self, frame_bgr: np.ndarray, h: int, w: int) -> np.ndarray:
+        """Textura suave + reflectividad HSV → máscara de regiones acuosas."""
+
+        # 1. Textura: diferencia local respecto al suavizado Gaussiano
+        gray  = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
         suave = cv2.GaussianBlur(gray, (self.cfg.texture_kernel, self.cfg.texture_kernel), 0)
-        # Diferencia local = "rugosidad" de la superficie
-        diff = np.abs(gray - suave)
-        # El agua tiene baja rugosidad → diff pequeño
+        diff  = np.abs(gray - suave)
         _, mask_textura = cv2.threshold(
             diff.astype(np.uint8), int(self.cfg.texture_max_std), 255, cv2.THRESH_BINARY_INV
         )
 
-        # 2. MÁSCARA DE REFLECTIVIDAD HSV
-        #    El agua refleja luz → V (value/brillo) alto
-        #    Las reflexiones son casi acromáticas → S (saturation) baja-media
-        hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
-        v_channel = hsv[:, :, 2]
-        s_channel = hsv[:, :, 1]
-
+        # 2. Reflectividad: V alto + S bajo en HSV
+        hsv       = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
         mask_reflectividad = np.zeros((h, w), dtype=np.uint8)
         mask_reflectividad[
-            (v_channel >= self.cfg.hsv_v_min) &
-            (s_channel <= self.cfg.hsv_s_max)
+            (hsv[:, :, 2] >= self.cfg.hsv_v_min) &
+            (hsv[:, :, 1] <= self.cfg.hsv_s_max)
         ] = 255
 
-        # 3. INTERSECCIÓN: solo regiones que son AMBAS suaves Y reflectivas
+        # 3. Intersección: suave Y reflectivo
         mask = cv2.bitwise_and(mask_textura, mask_reflectividad)
 
-        # 4. RESTRICCIÓN ESPACIAL: el agua está en el suelo, no en el cielo
-        sky_cut = int(h * self.cfg.min_y_frac)
-        mask[:sky_cut, :] = 0
-        floor_cut = int(h * self.cfg.max_y_frac)
-        mask[floor_cut:, :] = 0
+        # 4. Restricción espacial
+        mask[: int(h * self.cfg.min_y_frac), :] = 0
+        mask[int(h * self.cfg.max_y_frac):,  :] = 0
 
-        # 5. MORFOLOGÍA: cierra huecos pequeños en la máscara
+        # 5. Morfología
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self._morph_kernel)
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN,  self._morph_kernel)
 
@@ -152,14 +117,11 @@ class WaterVisualProposer:
         frame_curr_bgr: np.ndarray,
         h: int,
         w: int
-    ) -> tuple[np.ndarray, float]:
+    ) -> tuple:
         """
-        Detecta agua en movimiento usando flujo óptico Farneback.
-
-        El agua en movimiento (charcos con lluvia, flujos) tiene:
-          - magnitud de flujo > 0 (se mueve)
-          - coherencia angular alta (vectores apuntan en direcciones similares
-            en zonas contiguas, a diferencia del ruido o el movimiento de personas)
+        FIX: reemplaza el doble loop Python por operaciones NumPy vectorizadas.
+        El agua en movimiento tiene magnitud > umbral y coherencia angular alta
+        dentro de cada parche (vectores de flujo apuntan en direcciones similares).
         """
         g_prev = cv2.cvtColor(frame_prev_bgr, cv2.COLOR_BGR2GRAY)
         g_curr = cv2.cvtColor(frame_curr_bgr, cv2.COLOR_BGR2GRAY)
@@ -172,48 +134,53 @@ class WaterVisualProposer:
 
         magnitud, angulo = cv2.cartToPolar(flow[..., 0], flow[..., 1])
 
-        # Zonas con movimiento significativo
-        mask_movimiento = (magnitud > self.cfg.flow_mag_min).astype(np.uint8) * 255
+        # Restricción espacial antes del análisis de parches
+        magnitud[: int(h * self.cfg.min_y_frac), :] = 0
 
-        # Restricción espacial (agua en el suelo)
-        sky_cut = int(h * self.cfg.min_y_frac)
-        mask_movimiento[:sky_cut, :] = 0
+        p = self.cfg.flow_patch_size
 
-        # Coherencia angular por parches (32×32 px)
-        # Agua: los vectores de flujo son coherentes dentro de un parche
-        patch = 32
-        mask_coherente = np.zeros((h, w), dtype=np.uint8)
-        flow_score_acum = []
+        # Recortar al múltiplo exacto de p para poder hacer reshape
+        h_c = (h // p) * p
+        w_c = (w // p) * p
+        h_p = h_c // p
+        w_p = w_c // p
 
-        for py in range(0, h - patch, patch):
-            for px in range(0, w - patch, patch):
-                parche_mag = magnitud[py:py+patch, px:px+patch]
-                parche_ang = angulo[py:py+patch, px:px+patch]
-                parche_mov = mask_movimiento[py:py+patch, px:px+patch]
+        mag_crop = magnitud[:h_c, :w_c]
+        ang_crop = angulo[:h_c,   :w_c]
 
-                # Solo parches con suficiente movimiento
-                if np.count_nonzero(parche_mov) < (patch * patch * 0.3):
-                    continue
+        # Reshape en bloques [h_p, p, w_p, p]
+        mag_blocks = mag_crop.reshape(h_p, p, w_p, p)
+        ang_blocks = ang_crop.reshape(h_p, p, w_p, p)
 
-                # Coherencia: desviación estándar del ángulo (baja = coherente)
-                std_ang = np.std(parche_ang[parche_mov > 0])
-                coherencia = max(0.0, 1.0 - std_ang / np.pi)
+        # Fracción de píxeles con movimiento significativo por parche
+        mov_fraction = (mag_blocks > self.cfg.flow_mag_min).mean(axis=(1, 3))  # [h_p, w_p]
 
-                if coherencia >= self.cfg.flow_coherence_min:
-                    mask_coherente[py:py+patch, px:px+patch] = 255
-                    flow_score_acum.append(coherencia)
+        # Desviación estándar del ángulo por parche → coherencia
+        std_ang       = ang_blocks.std(axis=(1, 3))                            # [h_p, w_p]
+        coherencia    = np.clip(1.0 - std_ang / np.pi, 0.0, 1.0)              # [h_p, w_p]
 
-        # Score global de flujo para esta región
-        global_flow_score = float(np.mean(flow_score_acum)) if flow_score_acum else 0.0
+        # Parches válidos: suficiente movimiento Y alta coherencia
+        validos = (mov_fraction >= 0.3) & (coherencia >= self.cfg.flow_coherence_min)
 
-        # Morfología para limpiar
+        # Score global
+        global_flow_score = float(coherencia[validos].mean()) if validos.any() else 0.0
+
+        # Reconstruir máscara full-res con kron (cada parche → bloque p×p)
+        mask_coherente = np.kron(validos.astype(np.uint8), np.ones((p, p), dtype=np.uint8)) * 255
+
+        # Pad al tamaño original si el frame no era divisible exactamente
+        if mask_coherente.shape != (h, w):
+            pad_h = h - mask_coherente.shape[0]
+            pad_w = w - mask_coherente.shape[1]
+            mask_coherente = np.pad(mask_coherente, ((0, pad_h), (0, pad_w)))
+
         mask_coherente = cv2.morphologyEx(
-            mask_coherente, cv2.MORPH_CLOSE, self._morph_kernel
+            mask_coherente.astype(np.uint8), cv2.MORPH_CLOSE, self._morph_kernel
         )
 
         return mask_coherente, global_flow_score
 
-    def _contornos_a_boxes(self, mask: np.ndarray) -> list[list[int]]:
+    def _contornos_a_boxes(self, mask: np.ndarray) -> list:
         """Convierte máscara binaria en lista de bounding boxes [x1,y1,x2,y2]."""
         contornos, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         boxes = []
@@ -225,51 +192,24 @@ class WaterVisualProposer:
         return boxes
 
 
-# ─────────────────────────────────────────────────────────────────
-#  Score Fusion: combina evidencia de DINO + visual + flujo óptico
-# ─────────────────────────────────────────────────────────────────
 class WaterScoreFusion:
     """
-    Decide si una región es agua combinando tres fuentes de evidencia.
-    Cada score debe estar en [0, 1].
-
-    Ejemplo de uso:
-        fusion = WaterScoreFusion()
-        score = fusion.calcular(
-            score_dino=0.35,    # conf. de DINO (puede ser 0 si no detectó)
-            score_visual=0.72,  # qué tan "agua" parece visualmente
-            score_flow=0.60     # coherencia de flujo óptico (0 si imagen estática)
-        )
-        if score >= fusion.cfg.fusion_threshold:
-            # → pasar la región a SAM2
+    Fusiona evidencia de DINO + visual + flujo óptico en un score [0,1].
+    Si score_dino=0 pero score_visual es alto, puede superar el umbral →
+    resuelve el problema de DINO que no encuentra agua.
     """
 
     def __init__(self, config: Optional[WaterProposerConfig] = None):
         self.cfg = config or WaterProposerConfig()
 
-    def calcular(
-        self,
-        score_dino:   float,
-        score_visual: float,
-        score_flow:   float = 0.0
-    ) -> float:
-        """
-        Retorna score fusionado en [0, 1].
-        Si score_dino=0 pero score_visual es alto, puede igualmente superar
-        el umbral → resuelve el problema de DINO que no encuentra agua.
-        """
+    def calcular(self, score_dino: float, score_visual: float, score_flow: float = 0.0) -> float:
         w_total = self.cfg.w_visual + self.cfg.w_dino + self.cfg.w_flow
-        score = (
+        score   = (
             self.cfg.w_visual * score_visual +
             self.cfg.w_dino   * score_dino   +
             self.cfg.w_flow   * score_flow
         ) / w_total
         return float(np.clip(score, 0.0, 1.0))
 
-    def es_agua(
-        self,
-        score_dino:   float,
-        score_visual: float,
-        score_flow:   float = 0.0
-    ) -> bool:
+    def es_agua(self, score_dino: float, score_visual: float, score_flow: float = 0.0) -> bool:
         return self.calcular(score_dino, score_visual, score_flow) >= self.cfg.fusion_threshold
