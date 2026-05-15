@@ -1,0 +1,17 @@
+# .claudeignore - Bloqueo de archivos pesados
+**/node_modules/**
+**/.git/**
+**/__pycache__/**
+**/venv/**
+**/dist/**
+**/build/**
+
+# Datos de Computer Vision (Extremadamente costosos en tokens)
+*.jpg
+*.jpeg
+*.png
+*.mp4
+*.pth
+*.onnx
+*.weights
+datasets/

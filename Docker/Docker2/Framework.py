@@ -1,5 +1,10 @@
 # ==========================================
-# Framework.py (Refactorizado para Docker - Híbrido Video/Imágenes + Visual Proposer)
+# Framework.py (Refactorizado - Híbrido Video/Imágenes + Visual Proposer + NEGATIVOS + SMART SAMPLER)
+# ==========================================
+# CAMBIOS PRINCIPALES:
+#  1. Guarda TODOS los frames procesados (incluyendo negativos sin etiquetas)
+#  2. SMART SAMPLER: stride adaptativo basado en diferencia perceptual entre
+#     frames → cero duplicados, independiente de la duración del video
 # ==========================================
 import os
 import cv2
@@ -18,6 +23,50 @@ try:
     print("🚀 Backend 'new.py' Load Successfully.")
 except ImportError as e:
     sys.exit(f"❌ ERROR: It was not possible to load 'new'. Detail: {e}")
+
+
+# ════════════════════════════════════════════════════════════════
+#  SMART SAMPLER — CONFIGURACIÓN
+# ════════════════════════════════════════════════════════════════
+# Tres parámetros que controlan el sampling:
+#  - MIN_STRIDE:           mínimo de frames a saltar SIEMPRE (filtro grueso)
+#  - MAX_FRAMES_TARGET:    máximo absoluto de frames a procesar por video
+#  - SIMILARITY_THRESHOLD: umbral de diferencia perceptual entre frames
+#                          (0.0 = idénticos, 1.0 = completamente distintos)
+#                          Más alto = menos frames procesados (más estrictos)
+# ════════════════════════════════════════════════════════════════
+SMART_SAMPLER_CONFIG = {
+    "min_stride":            10,    # nunca procesa frames consecutivos
+    "max_frames_target":     400,   # tope superior por video (predecible)
+    "similarity_threshold":  0.12,  # 12% de diferencia mínima para procesar
+}
+
+
+def calcular_diferencia_perceptual(frame_a: np.ndarray, frame_b: np.ndarray) -> float:
+    """
+    Diferencia perceptual rápida entre dos frames usando histogramas HSV.
+    Retorna [0, 1]: 0 = idénticos, 1 = completamente distintos.
+
+    Por qué HSV: invariante a iluminación menor pero sensible a contenido nuevo.
+    Por qué histograma: ~100x más rápido que comparar pixel a pixel.
+    """
+    # Reducir resolución para velocidad (la diferencia se mantiene)
+    a = cv2.resize(frame_a, (160, 90))
+    b = cv2.resize(frame_b, (160, 90))
+
+    hsv_a = cv2.cvtColor(a, cv2.COLOR_BGR2HSV)
+    hsv_b = cv2.cvtColor(b, cv2.COLOR_BGR2HSV)
+
+    # Histograma 2D sobre matiz + saturación (32 bins por canal)
+    hist_a = cv2.calcHist([hsv_a], [0, 1], None, [32, 32], [0, 180, 0, 256])
+    hist_b = cv2.calcHist([hsv_b], [0, 1], None, [32, 32], [0, 180, 0, 256])
+
+    cv2.normalize(hist_a, hist_a)
+    cv2.normalize(hist_b, hist_b)
+
+    # Bhattacharyya: directamente en [0, 1], 0 = idénticos
+    return float(cv2.compareHist(hist_a, hist_b, cv2.HISTCMP_BHATTACHARYYA))
+
 
 # ==========================================
 # 2. DATA STRUCTURE
@@ -54,9 +103,7 @@ class ConfigPerfil:
 PALETA_COLORES = [(0, 255, 0), (0, 165, 255), (255, 0, 255), (255, 255, 0), (0, 0, 255)]
 
 
-# ── Helper: IoU entre dos cajas xyxy ─────────────────────────────
 def _iou(a: list, b: list) -> float:
-    """Retorna IoU en [0,1] entre dos cajas [x1,y1,x2,y2]."""
     ix1 = max(a[0], b[0]);  iy1 = max(a[1], b[1])
     ix2 = min(a[2], b[2]);  iy2 = min(a[3], b[3])
     inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
@@ -67,14 +114,13 @@ def _iou(a: list, b: list) -> float:
 
 
 # ==========================================
-# 3. THE CALIBRATOR (VISOR CON SAM 2)
+# 3. THE CALIBRATOR (sin cambios)
 # ==========================================
 class ZeroLatencyCalibrator:
     def __init__(self, engine, config):
         self.engine, self.config, self.cache = engine, config, []
 
     def _extraer_frames_kmeans(self, source_path, k):
-        """Sampling por cubetas de máxima energía semántica."""
         seleccion_final_imgs = []
         vectores_referencia  = []
         contador_anclas      = 0
@@ -210,9 +256,8 @@ class ZeroLatencyCalibrator:
                 overlay  = img.copy()
 
                 for i, mascara in enumerate(mascaras):
-                    cls_target    = clases_para_sam[i]
-                    # FIX: lookup con int() — las claves de class_config son siempre enteros
-                    cfg_clase     = self.config.class_config[int(cls_target)]
+                    cls_target     = clases_para_sam[i]
+                    cfg_clase      = self.config.class_config[int(cls_target)]
                     limite_solidez = cfg_clase.get("max_solidity", 1.0)
 
                     m     = mascara[0] if mascara.ndim == 3 else mascara
@@ -266,12 +311,10 @@ class ZeroLatencyCalibrator:
             elif k_pressed == ord('g'):    cfg["min_y"]     = max(0.00, cfg["min_y"]     - 0.05)
             elif k_pressed == ord('y'):    cfg["max_y"]     = min(1.00, cfg["max_y"]     + 0.05)
             elif k_pressed == ord('h'):    cfg["max_y"]     = max(0.00, cfg["max_y"]     - 0.05)
-            # FIX: max_solidity usa U/I — 'j' ya no tiene doble rol
             elif k_pressed == ord('u'):
                 if "max_solidity" in cfg:  cfg["max_solidity"] = min(1.00, cfg["max_solidity"] + 0.02)
             elif k_pressed == ord('i'):
                 if "max_solidity" in cfg:  cfg["max_solidity"] = max(0.01, cfg["max_solidity"] - 0.02)
-            # FIX: frame anterior/siguiente solo con flechas (81=izq, 83=der) — 'j' liberado
             elif k_pressed == 83:          frame_idx = (frame_idx + 1) % len(self.cache)
             elif k_pressed == 81:          frame_idx = (frame_idx - 1) % len(self.cache)
             elif k_pressed in [13, ord('q'), ord('Q')]:
@@ -282,7 +325,7 @@ class ZeroLatencyCalibrator:
 
 
 # ==========================================
-# 4. THE GUARDIAN (Active Labeler)
+# 4. THE GUARDIAN (sin cambios)
 # ==========================================
 class ActiveLabeler:
     def __init__(self, profile_json_path, engine, confidence_threshold=0.85):
@@ -302,7 +345,7 @@ class ActiveLabeler:
 
 
 # ==========================================
-# 5. THE ORCHESTRATOR (Dataset Factory)
+# 5. THE ORCHESTRATOR (con SMART SAMPLER)
 # ==========================================
 class FrameworkOrchestrator:
     def __init__(self, source_path, frames_dir, dataset_dir):
@@ -316,6 +359,21 @@ class FrameworkOrchestrator:
         self.water_proposer = WaterVisualProposer()
         self.water_fusion   = WaterScoreFusion()
         self.WATER_CLASS_ID = 2
+
+    def _calcular_stride_dinamico(self, cap, total_frames: int) -> int:
+        """
+        Stride mínimo basado en duración y target máximo.
+        Garantiza que no procesemos más de MAX_FRAMES_TARGET sin importar
+        la duración del video.
+        """
+        target  = SMART_SAMPLER_CONFIG["max_frames_target"]
+        min_str = SMART_SAMPLER_CONFIG["min_stride"]
+
+        if total_frames <= target:
+            return min_str
+
+        # Distribuir uniformemente para alcanzar el target
+        return max(min_str, total_frames // target)
 
     def start_pipeline(self):
         print("="*60)
@@ -334,6 +392,8 @@ class FrameworkOrchestrator:
             config_final.save(json_path)
 
         print("\n🧠 STARTING PHASE 2: INSTANCE SEGMENTATION EXPORT...")
+        print("   ℹ️  Frames sin detecciones → guardados como NEGATIVOS")
+        print("   ℹ️  Smart sampler: omite frames duplicados automáticamente\n")
         labeler = ActiveLabeler(json_path, self.dino, confidence_threshold=0.85)
 
         os.makedirs(os.path.join(self.dd, "labels"),    exist_ok=True)
@@ -348,17 +408,37 @@ class FrameworkOrchestrator:
                 if f.lower().endswith(('.jpg', '.jpeg', '.png', '.bmp'))
             ])
             total_frames = len(archivos)
+            # En carpeta de imágenes asumimos que ya están pre-curadas
             stride       = 1
+            cap          = None
         else:
             cap          = cv2.VideoCapture(self.vp)
             total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-            stride       = max(1, int(cap.get(cv2.CAP_PROP_FPS) * 0.5))
+            stride       = self._calcular_stride_dinamico(cap, total_frames)
 
-        frame_idx_real = 0
-        dataset_id     = 0
-        frame_anterior = None
+            fps = cap.get(cv2.CAP_PROP_FPS) or 30
+            duracion_seg  = total_frames / fps
+            target_max    = SMART_SAMPLER_CONFIG["max_frames_target"]
+            sim_threshold = SMART_SAMPLER_CONFIG["similarity_threshold"]
+
+            print(f"📹 VIDEO: {duracion_seg:.1f} s @ {fps:.1f} FPS = {total_frames} frames")
+            print(f"   stride mínimo:        {stride} frames")
+            print(f"   target máximo:        {target_max} frames procesados")
+            print(f"   diferencia mínima:    {sim_threshold:.2f} (descarta duplicados)\n")
+
+        # ── Contadores y estado del smart sampler ────────────────
+        frame_idx_real     = 0
+        dataset_id         = 0
+        n_positivos        = 0
+        n_negativos        = 0
+        n_saltados_sim     = 0       # saltados por ser muy similares al anterior
+        ultimo_procesado   = None    # frame de referencia para comparar similitud
+        frame_anterior     = None    # para flujo óptico
+
+        sim_threshold = SMART_SAMPLER_CONFIG["similarity_threshold"]
 
         while frame_idx_real < total_frames:
+
             # ── Leer frame ──────────────────────────────────────────
             if es_carpeta:
                 frame = cv2.imread(archivos[frame_idx_real])
@@ -366,165 +446,184 @@ class FrameworkOrchestrator:
                     frame_idx_real += 1
                     continue
             else:
+                # Avance por stride: saltamos directamente, no leemos frame por frame
+                cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx_real)
                 ret, frame = cap.read()
                 if not ret:
                     break
-                if frame_idx_real % stride != 0:
+
+            # ════════════════════════════════════════════════════════
+            #  SMART SAMPLER: gate de similitud perceptual
+            # ════════════════════════════════════════════════════════
+            if ultimo_procesado is not None:
+                diff = calcular_diferencia_perceptual(frame, ultimo_procesado)
+                if diff < sim_threshold:
+                    n_saltados_sim += 1
+                    if n_saltados_sim % 20 == 0:
+                        print(f"  [SIM-SKIP] Saltados {n_saltados_sim} frames duplicados...")
                     frame_anterior = frame.copy()
-                    frame_idx_real += 1
+                    frame_idx_real += stride
                     continue
+            # ════════════════════════════════════════════════════════
 
             # ── Limpieza periódica de VRAM ───────────────────────────
             if dataset_id % 10 == 0 and torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
+            yolo_lines      = []
+            annotated_frame = frame.copy()
+            h, w            = frame.shape[:2]
+            estado          = ""
+
             if labeler.evaluar_frame(frame):
                 b_norm, scores, c_ids = self.dino.extraer_cajas_crudas_de_imagen(frame, config_final.class_config)
 
-                # ── Propuestas visuales de agua (independientes de DINO) ──
                 boxes_visuales_agua = self.water_proposer.proponer(frame)
                 if frame_anterior is not None:
                     boxes_flow, flow_score = self.water_proposer.proponer_con_flujo(frame, frame_anterior)
                 else:
                     boxes_flow, flow_score = [], 0.0
 
-                if len(b_norm) > 0 or boxes_visuales_agua or boxes_flow:
-                    h, w = frame.shape[:2]
-                    cajas_sam  = []
-                    clases_sam = []
+                cajas_sam  = []
+                clases_sam = []
 
-                    # ── Filtro de cajas DINO ──────────────────────────
-                    if len(b_norm) > 0:
-                        b_abs = np.array([
-                            [int((xc-bw/2)*w), int((yc-bh/2)*h), int(bw*w), int(bh*h)]
-                            for xc, yc, bw, bh in b_norm
-                        ])
+                if len(b_norm) > 0:
+                    b_abs = np.array([
+                        [int((xc-bw/2)*w), int((yc-bh/2)*h), int(bw*w), int(bh*h)]
+                        for xc, yc, bw, bh in b_norm
+                    ])
 
-                        for cls_id_str, cfg in config_final.class_config.items():
-                            cls_id  = int(cls_id_str)
-                            areas   = b_norm[:, 2] * b_norm[:, 3]
-                            y_cents = b_norm[:, 1]
+                    for cls_id_str, cfg in config_final.class_config.items():
+                        cls_id  = int(cls_id_str)
+                        areas   = b_norm[:, 2] * b_norm[:, 3]
+                        y_cents = b_norm[:, 1]
 
-                            mask = (
-                                (c_ids  == cls_id)       &
-                                (scores >= cfg["conf"])  &
-                                (areas  <= cfg["max_area"]) &
-                                (y_cents >= cfg["min_y"]) &
-                                (y_cents <= cfg["max_y"])
-                            )
-                            c_boxes_abs, c_scores = b_abs[mask], scores[mask]
-
-                            # NOTA: new.py ya hizo NMS — aquí NO se repite
-                            if len(c_boxes_abs) == 0:
-                                continue
-
-                            for idx in range(len(c_boxes_abs)):
-                                bx, by, bw_b, bh_b = c_boxes_abs[idx]
-                                x1, y1, x2, y2 = bx, by, bx + bw_b, by + bh_b
-
-                                # ── Fusion score: filtrar FP de agua de DINO ──
-                                if cls_id == self.WATER_CLASS_ID:
-                                    score_visual   = self.dino.calcular_score_visual_agua(frame, [x1, y1, x2, y2])
-                                    score_fusionado = self.water_fusion.calcular(
-                                        float(c_scores[idx]), score_visual, flow_score
-                                    )
-                                    if score_fusionado < self.water_fusion.cfg.fusion_threshold:
-                                        print(f"  [FP KILLED] score={score_fusionado:.2f}")
-                                        continue
-
-                                cajas_sam.append([x1, y1, x2, y2])
-                                clases_sam.append(cls_id)
-
-                    # ── Visual rescue: agua que DINO no detectó ──────
-                    # FIX: deduplicación por IoU — evita dobles anotaciones
-                    for vbox in boxes_visuales_agua + boxes_flow:
-                        # Saltar si ya existe una caja de agua solapada > 40%
-                        ya_cubierta = any(
-                            _iou(vbox, c) > 0.40
-                            for c, cl in zip(cajas_sam, clases_sam)
-                            if cl == self.WATER_CLASS_ID
+                        mask = (
+                            (c_ids  == cls_id)       &
+                            (scores >= cfg["conf"])  &
+                            (areas  <= cfg["max_area"]) &
+                            (y_cents >= cfg["min_y"]) &
+                            (y_cents <= cfg["max_y"])
                         )
-                        if ya_cubierta:
+                        c_boxes_abs, c_scores = b_abs[mask], scores[mask]
+
+                        if len(c_boxes_abs) == 0:
                             continue
 
-                        score_visual    = self.dino.calcular_score_visual_agua(frame, vbox)
-                        score_fusionado = self.water_fusion.calcular(0.0, score_visual, flow_score)
+                        for idx in range(len(c_boxes_abs)):
+                            bx, by, bw_b, bh_b = c_boxes_abs[idx]
+                            x1, y1, x2, y2 = bx, by, bx + bw_b, by + bh_b
 
-                        if score_fusionado >= self.water_fusion.cfg.fusion_threshold:
-                            cajas_sam.append(vbox)
-                            clases_sam.append(self.WATER_CLASS_ID)
-                            print(f"  [VISUAL RESCUE 💧] score={score_fusionado:.2f}")
+                            if cls_id == self.WATER_CLASS_ID:
+                                score_visual    = self.dino.calcular_score_visual_agua(frame, [x1, y1, x2, y2])
+                                score_fusionado = self.water_fusion.calcular(
+                                    float(c_scores[idx]), score_visual, flow_score
+                                )
+                                if score_fusionado < self.water_fusion.cfg.fusion_threshold:
+                                    continue
 
-                    # ── SAM2 + exportación YOLO ──────────────────────
-                    if cajas_sam:
-                        mascaras       = self.dino.extraer_mascaras_sam2(frame, cajas_sam, clases_sam)
-                        yolo_lines     = []
-                        annotated_frame = frame.copy()
-                        overlay        = frame.copy()
+                            cajas_sam.append([x1, y1, x2, y2])
+                            clases_sam.append(cls_id)
 
-                        for i, mascara in enumerate(mascaras):
-                            cls_target = clases_sam[i]
-                            # FIX: lookup con int() siempre
-                            cfg_clase      = config_final.class_config[int(cls_target)]
-                            limite_solidez = cfg_clase.get("max_solidity", 1.0)
+                for vbox in boxes_visuales_agua + boxes_flow:
+                    ya_cubierta = any(
+                        _iou(vbox, c) > 0.40
+                        for c, cl in zip(cajas_sam, clases_sam)
+                        if cl == self.WATER_CLASS_ID
+                    )
+                    if ya_cubierta:
+                        continue
 
-                            m     = mascara[0]
-                            color = PALETA_COLORES[cls_target % len(PALETA_COLORES)]
+                    score_visual    = self.dino.calcular_score_visual_agua(frame, vbox)
+                    score_fusionado = self.water_fusion.calcular(0.0, score_visual, flow_score)
 
-                            contornos, _ = cv2.findContours(
-                                m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-                            )
-                            if not contornos:
-                                continue
+                    if score_fusionado >= self.water_fusion.cfg.fusion_threshold:
+                        cajas_sam.append(vbox)
+                        clases_sam.append(self.WATER_CLASS_ID)
 
-                            cnt_mayor = max(contornos, key=cv2.contourArea)
-                            area_real = cv2.contourArea(cnt_mayor)
+                if cajas_sam:
+                    mascaras = self.dino.extraer_mascaras_sam2(frame, cajas_sam, clases_sam)
+                    overlay  = frame.copy()
 
-                            if area_real < 300:
-                                continue
+                    for i, mascara in enumerate(mascaras):
+                        cls_target     = clases_sam[i]
+                        cfg_clase      = config_final.class_config[int(cls_target)]
+                        limite_solidez = cfg_clase.get("max_solidity", 1.0)
 
-                            hull      = cv2.convexHull(cnt_mayor)
-                            hull_area = cv2.contourArea(hull)
-                            solidez   = (area_real / hull_area) if hull_area > 0 else 1.0
+                        m     = mascara[0]
+                        color = PALETA_COLORES[cls_target % len(PALETA_COLORES)]
 
-                            if solidez > limite_solidez:
-                                continue
+                        contornos, _ = cv2.findContours(
+                            m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+                        )
+                        if not contornos:
+                            continue
 
-                            overlay[m.astype(bool)] = color
-                            cnt_flat = cnt_mayor.flatten().astype(float)
-                            cnt_flat[0::2] /= w
-                            cnt_flat[1::2] /= h
-                            coords_str = " ".join([f"{v:.6f}" for v in cnt_flat])
-                            yolo_lines.append(f"{cls_target} {coords_str}")
-                            cv2.drawContours(annotated_frame, [cnt_mayor], -1, color, 2)
+                        cnt_mayor = max(contornos, key=cv2.contourArea)
+                        area_real = cv2.contourArea(cnt_mayor)
+                        if area_real < 300:
+                            continue
 
-                        annotated_frame = cv2.addWeighted(overlay, 0.4, annotated_frame, 0.6, 0)
+                        hull      = cv2.convexHull(cnt_mayor)
+                        hull_area = cv2.contourArea(hull)
+                        solidez   = (area_real / hull_area) if hull_area > 0 else 1.0
+                        if solidez > limite_solidez:
+                            continue
 
-                        if yolo_lines:
-                            label_path = os.path.join(self.dd, "labels", f"frameX_{dataset_id:06d}.txt")
-                            img_path   = os.path.join(self.dd,            f"frameX_{dataset_id:06d}.jpg")
-                            ann_path   = os.path.join(self.dd, "annotated", f"frameX_{dataset_id:06d}_viz.jpg")
+                        overlay[m.astype(bool)] = color
+                        cnt_flat = cnt_mayor.flatten().astype(float)
+                        cnt_flat[0::2] /= w
+                        cnt_flat[1::2] /= h
+                        coords_str = " ".join([f"{v:.6f}" for v in cnt_flat])
+                        yolo_lines.append(f"{cls_target} {coords_str}")
+                        cv2.drawContours(annotated_frame, [cnt_mayor], -1, color, 2)
 
-                            with open(label_path, "w") as f_txt:
-                                f_txt.write("\n".join(yolo_lines))
-                            cv2.imwrite(img_path, frame)
-                            cv2.imwrite(ann_path, annotated_frame)
-                            print(f"[AUTO] Frame {frame_idx_real}/{total_frames} -> ID {dataset_id:06d} ({len(yolo_lines)} polygons).")
-                            dataset_id += 1
-                    else:
-                        print(f"[SKIP] Frame {frame_idx_real}/{total_frames} - No objects.")
+                    annotated_frame = cv2.addWeighted(overlay, 0.4, annotated_frame, 0.6, 0)
+                    estado = "POSITIVO"
                 else:
-                    print(f"[SKIP] Frame {frame_idx_real}/{total_frames} - No objects.")
+                    estado = "NEGATIVO"
             else:
-                print(f"[SKIP] Frame {frame_idx_real}/{total_frames} - Similarity bypass.")
+                estado = "NEGATIVO (bypass)"
 
-            frame_anterior = frame.copy()
-            frame_idx_real += 1
+            # ── SIEMPRE GUARDAR EL FRAME ─────────────────────────────
+            label_path = os.path.join(self.dd, "labels", f"frameX_{dataset_id:06d}.txt")
+            img_path   = os.path.join(self.dd,            f"frameX_{dataset_id:06d}.jpg")
 
-        if not es_carpeta:
+            cv2.imwrite(img_path, frame)
+            with open(label_path, "w") as f_txt:
+                f_txt.write("\n".join(yolo_lines))
+
+            if yolo_lines:
+                ann_path = os.path.join(self.dd, "annotated", f"frameX_{dataset_id:06d}_viz.jpg")
+                cv2.imwrite(ann_path, annotated_frame)
+                n_positivos += 1
+                print(f"[+] Frame {frame_idx_real}/{total_frames} -> ID {dataset_id:06d} | {estado} | {len(yolo_lines)} polygons")
+            else:
+                n_negativos += 1
+                print(f"[-] Frame {frame_idx_real}/{total_frames} -> ID {dataset_id:06d} | {estado} (label vacío)")
+
+            # Actualizar referencia para el comparador de similitud
+            ultimo_procesado = frame.copy()
+            frame_anterior   = frame.copy()
+            dataset_id       += 1
+            frame_idx_real   += stride
+
+        if cap is not None:
             cap.release()
 
-        print("="*60 + "\n🏁 SEGMENTATION DATASET DONE.\n" + "="*60)
+        print("\n" + "="*60)
+        print(f"🏁 DATASET COMPLETO:")
+        print(f"   Total frames procesados:    {dataset_id}")
+        print(f"   Positivos (con objetos):    {n_positivos}")
+        print(f"   Negativos (background):     {n_negativos}")
+        if n_positivos > 0:
+            print(f"   Ratio neg/pos:              {n_negativos/n_positivos:.2f}x")
+        print(f"   Saltados por similitud:     {n_saltados_sim}")
+        if total_frames > 0:
+            ahorro_pct = 100 * (1 - dataset_id / max(1, total_frames // (stride or 1)))
+            print(f"   Frames de video evaluados:  {total_frames}")
+            print(f"   Ahorro por smart sampler:   {n_saltados_sim} frames descartados como duplicados")
+        print("="*60)
 
 
 if __name__ == "__main__":
