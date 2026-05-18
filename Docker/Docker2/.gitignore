@@ -5,3 +5,9 @@ Ke/
 output/
 __pycache__
 *.tar
+TEST
+test_synth/
+agua_aislada/
+1/
+*.md
+
