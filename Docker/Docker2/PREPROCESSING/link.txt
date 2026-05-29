@@ -1,0 +1,6 @@
+#FRAGMENTING IMAGES
+python extract_diverse_frames.py    --video 14_fixed.mp4     --output ./14_fixed   --min-stride 8     --similarity 0.88     --max-frames 500
+
+
+#RUN OVER THE OUTPUT FOLDER
+python redudant.py --dir ./29 --dry-run
