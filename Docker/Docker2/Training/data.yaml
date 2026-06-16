@@ -1,0 +1,8 @@
+path: /home/kevin/Documents/HITL/DS  # root dataset folder — must match output_dir in split_dataset.py
+train: train/images                   # subfolder inside path that contains training images (do not change)
+val: val/images                       # subfolder inside path that contains validation images (do not change)
+
+names:
+  # 0: Person                         # commented out — not part of this training run
+  # 1: Car                            # commented out — not part of this training run
+  0: Water                            # class 0 — the only active class being trained
