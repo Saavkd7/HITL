@@ -1,0 +1,438 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{parskip}
+\usepackage{enumitem}
+
+\lstset{
+    basicstyle=\ttfamily\small,
+    keywordstyle=\color{blue!60!black}\bfseries,
+    commentstyle=\color{gray},
+    stringstyle=\color{orange!70!black},
+    breaklines=true,
+    frame=single,
+    numbers=left,
+    numberstyle=\tiny\color{gray},
+    language=Python,
+    showstringspaces=false
+}
+
+\title{A Human Calibrator for Automatic Labeling}
+\author{Saavkd7}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Open-vocabulary detectors like Grounding DINO can find almost anything you describe in text, and SAM 2 can turn a box into a pixel-accurate mask. Neither one knows what "good enough" looks like for your specific footage. A confidence threshold tuned for a well-lit highway camera will miss half the pedestrians in a dim parking lot, and the box-to-mask strategy that works for a car falls apart on a water puddle. This paper describes the system we built to close that gap: a two-file pipeline, \texttt{new.py} and \texttt{Framework.py}, where a human tunes per-class detection parameters once on a short reference video, and that calibration then drives unattended labeling across an entire batch of footage. Two design principles run through every fix described here, both learned by actually running the pipeline against real footage on real GPU hardware rather than trusting the code by inspection: first, every "magic number" a human once guessed (a similarity threshold, a fixed NMS value) gets replaced by a number derived from real data the moment we could measure one; second, a bug that looks fixed on paper can still be hiding a deeper one underneath, and the only way to know is to run it.
+\end{abstract}
+
+\section{Why calibration, not just detection}
+
+Running Grounding DINO with a fixed confidence threshold and a fixed NMS value across every video is the fast way to get a bad dataset. Person detections need a low threshold because pedestrians seen from behind, far away, or partially cropped score low. Vehicle detections can tolerate a much higher one. A water class needs an entirely different segmentation strategy, since a bounding box around a puddle gives SAM 2 no information about where the reflective edge actually ends.
+
+Our answer is to stop treating these as constants and start treating them as a profile: a small dictionary of per-class knobs, tuned once by a human watching live SAM 2 output on a handful of representative frames, then reused unchanged for the rest of the batch. The system has exactly two files. \texttt{new.py} is the motor: it owns the actual Grounding DINO and SAM 2 model instances and exposes a handful of methods that take a frame and a class config and return boxes, embeddings, or masks. \texttt{Framework.py} is the orchestrator: it owns the calibration UI, the profile that comes out of it, and the batch loop that applies that profile to real footage.
+
+\section{The class config: the one data structure everything else depends on}
+
+Every class the pipeline knows about is described by one dictionary. Person and car are the two classes active by default today; tree and water are left commented out until a deployment actually needs them. Tree needs nothing special: it would run through the exact same box-mode detection and segmentation path as person and car the moment it is uncommented. Water is the one class with dedicated machinery of its own, the point-based SAM 2 prompt and the optional \texttt{max\_solidity} filter (Section~\ref{sec:water} shows exactly how), and that machinery activates by name, not by class id.
+
+\begin{lstlisting}
+DEFAULT_CLASS_CONFIG = {
+    0: {
+        "names": [
+            "person", "pedestrian", "person walking", "person from behind",
+            "person crossing the street"
+        ],
+        "conf": 0.25, "nms": 0.40, "max_area": 0.15, "min_y": 0.0, "max_y": 1.0
+    },
+    1: {
+        "names": [
+            "car", "vehicle", "truck", "bus", "van", "profile bus",
+            "car from behind", "parked car"
+        ],
+        "conf": 0.35, "nms": 0.40, "max_area": 0.60, "min_y": 0.0, "max_y": 0.90
+    },
+    # 2: { "names": ["tree"], ... },
+    # 3: { "names": ["liquid water puddle", "standing water", "water reflection"],
+    #      ..., "max_solidity": 0.88 },
+}
+\end{lstlisting}
+
+\texttt{names} is the list of text phrases fed to Grounding DINO as its prompt for that class. \texttt{conf} and \texttt{nms} are the confidence and IoU thresholds applied to that class's detections. \texttt{max\_area}, \texttt{min\_y}, and \texttt{max\_y} are geometric filters in normalized image coordinates, so a "person" detection covering 80\% of the frame or sitting above the horizon line gets thrown out regardless of confidence.
+
+Person and car did not stay at two plain-noun phrases apiece, and they did not stay at the eight-and-ten-phrase version tried in between either. Section~\ref{sec:prompt-lit} covers why the second version, the one with distance and scale attributes, made things measurably worse, not better, and is exactly the shape of failure the published literature predicts.
+
+Class 3 is water (Section~\ref{sec:water}), and it is written the way every class should be: by name, not by a special id.
+
+This dictionary is the entire interface between the two files. \texttt{new.py} never hardcodes class names or thresholds inside its methods; every one of them takes \texttt{class\_config} as an argument and reads what it needs from it. \texttt{Framework.py} owns the only copy that matters at runtime, mutates it live while the human is calibrating, and serializes it to disk once the session ends.
+
+\subsection{\texttt{max\_solidity}: rejecting masks that are too clean to be water}
+\label{sec:water}
+
+Water almost never has a clean outline. A puddle's edge follows whatever cracked, uneven ground it is sitting in, so its contour is irregular. A false positive on water, on the other hand, is usually something with a genuinely straight or geometric edge that got a high confidence score for the wrong reason: a manhole cover, a paved rectangle catching glare, a shadow with a hard boundary. Those shapes are visually reflective enough to fool the text-conditioned detector, but their outline gives them away, and \texttt{max\_solidity} is the filter built specifically to catch that.
+
+Solidity here means the standard shape metric, contour area divided by the area of its convex hull:
+
+\begin{lstlisting}
+contours, _  = cv2.findContours(m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+main_cnt     = max(contours, key=cv2.contourArea)
+real_area    = cv2.contourArea(main_cnt)
+hull         = cv2.convexHull(main_cnt)
+hull_area    = cv2.contourArea(hull)
+solidity     = real_area / hull_area if hull_area > 0 else 1.0
+
+if solidity > solidity_limit:
+    continue  # reject this mask, its shape is too geometric
+\end{lstlisting}
+
+A perfect circle or rectangle has solidity at or near 1.0, since its contour and its convex hull are almost the same shape. An irregular blob, like an actual puddle with a ragged waterline, comes in noticeably lower, because the hull has to bridge over every inward dent in the boundary. Setting \texttt{max\_solidity} to 0.88 means: if the mask SAM 2 handed back is more than 88\% as solid as its own convex hull, throw it out, it is too clean to trust as water.
+
+Two details matter for how this behaves in practice. First, the check reads \texttt{cfg\_class.get("max\_solidity", 1.0)}, so it defaults to 1.0 when a class does not define the key, and since real solidity can never exceed 1.0, the comparison \texttt{solidity > 1.0} is never true, meaning the filter is a strict no-op for any class that does not opt in. Second, the calibrator exposes it live, on the \texttt{[U/J]} keys, but only for classes that already have the key: pressing U or J does nothing for a class that never defined \texttt{max\_solidity}, by design.
+
+The part worth calling out is how "water" gets identified in the first place, since it is what lets \texttt{extract\_sam2\_masks} (Section~\ref{sec:masks}) know which class needs the special point-based prompt instead of the plain box path:
+
+\begin{lstlisting}
+@staticmethod
+def _resolve_water_class_ids(class_config):
+    water_ids = set()
+    for cls_id, cfg in class_config.items():
+        names_joined = " ".join(cfg.get("names", [])).lower()
+        if "water" in names_joined or "agua" in names_joined:
+            water_ids.add(int(cls_id))
+    return water_ids
+\end{lstlisting}
+
+Nothing about class 2, class 3, or any specific id is special-cased. The function reads the actual names configured for each class and only routes a class through the point-based prompt if it is genuinely named water or agua. This matters because \texttt{DEFAULT\_CLASS\_CONFIG} is user-editable: someone can add, remove, comment out, or reorder classes, exactly as we did when we disabled tree and water above, without ever touching \texttt{extract\_sam2\_masks} again.
+
+\section{Writing a prompt: what goes in \texttt{names}}
+\label{sec:prompt-lit}
+
+\texttt{names} is an ordinary Python list of strings, comma-separated like any other list:
+
+\begin{lstlisting}
+"names": ["car", "vehicle", "truck", "bus", "van", "profile bus",
+          "car from behind", "parked car"]
+\end{lstlisting}
+
+Each string is one phrasing of the same physical thing, and each one is not decorative. Grounding DINO's recall on a class depends heavily on how many ways you describe it, especially for objects that vary a lot in appearance: a car seen head-on, from behind, or half-hidden behind another car are three different visual patterns, and a prompt list that only says "car" will reliably find the first and miss the other two.
+
+The comma-separated Python list is not, however, what actually reaches Grounding DINO. \texttt{extract\_raw\_boxes\_from\_image} builds the real prompt by joining every phrase with a period:
+
+\begin{lstlisting}
+flat_prompt = " . ".join(cls_data["names"]).lower().strip() + "."
+\end{lstlisting}
+
+The period is deliberate and it is not interchangeable with a comma. The official Grounding DINO repository states this directly: "We suggest separating different category names with \texttt{.} for Grounding DINO" \cite{groundingdino-readme}, and the model card documentation gives the same rule with an example, \texttt{"a cat. a dog."} \cite{hf-grounding-dino}. This follows from how the model was trained: Grounding DINO encodes each category or referring expression as an independent sub-sentence with block-diagonal attention masks, so that multi-word phrases stay intact while different phrases do not interfere with each other \cite{groundingdino-paper}. A comma or "and" reads instead as a single compound phrase, pushing the model toward grounding the whole thing as one concept instead of searching for each one separately.
+
+\subsection{Why the first revision of these prompts made things worse}
+
+An earlier revision of \texttt{names} for both person and car added phrases for viewing angle, and also for distance and scale: "distant person", "small person far away", "distant car", "small car far away". The intent was to widen recall for hard cases. Run against real footage, it did the opposite: on multiple frames it produced a mask covering an entire dirt road, stretching to the vanishing point, labeled as class 0, person.
+
+This is not an idiosyncrasy of this pipeline. It is a documented, structural property of how Grounding DINO resolves a prompt against a region that does not actually contain the described object. Grounding DINO's own open issue tracker has a long-standing report of exactly this failure mode: querying the model for a class that is not present in the image still returns a bounding box, often with a deceptively high confidence score \cite{gdino-issue84}. One explanation offered in that thread, from a contributor reviewing the architecture, is that the model's feature enhancer performs cross-modal fusion between the image and text features regardless of whether they actually correspond, and the query-selection stage then still has to pick a "best" region from that fused representation, high confidence or not \cite{gdino-issue84}. A separate empirical study of Grounding DINO used for automated annotation confirms the practical consequence directly: false positive detections with appreciable confidence scores generally occupy large image areas, and can usually be filtered by their relative size \cite{gdino-sam-annotation-study}. That is a precise description of the dirt-road mask this pipeline produced: no person was present, the model still had to answer the prompt, and the "best" answer it found was the single largest, most salient region in the frame.
+
+Separately, and compounding the same failure, using entities with attributes as prompts (rather than plain entity names) has been observed to increase the rate of false detections, because attribute words can lead the model to lock onto the wrong region \cite{entity-attribute-false-positives}. "Distant", "small", and "far away" are exactly this kind of attribute: they do not name a different concrete thing, they hedge the scale and clarity of the same thing, and that hedge is what a vague, large, low-detail region like a receding dirt road can slip through.
+
+Both fixes are already in \texttt{DEFAULT\_CLASS\_CONFIG}. The scale/distance attribute phrases were removed, keeping only phrases that name a concrete entity, pose, or viewing angle. And \texttt{max\_area} for person was tightened from 0.30 to 0.15, a direct application of the area-based filtering the literature above validates: a real person, even a near one, rarely fills 15\% of a wide-angle GoPro frame, but a road stretching across the lower half of the image easily does.
+
+\subsection{A structural risk not yet addressed here}
+
+One thing the same literature flags that this pipeline does not yet act on: \texttt{extract\_raw\_boxes\_from\_image} calls Grounding DINO's \texttt{predict()} with \texttt{box\_threshold=0.05} and \texttt{text\_threshold=0.05}, deliberately permissive, so that the per-class \texttt{conf} a human calibrates is the only real gate. The authors' own reference implementation defaults to \texttt{box\_threshold=0.35}, \texttt{text\_threshold=0.25} \cite{groundingdino-readme}, roughly seven and five times stricter respectively. Community reports of high-confidence false positives on absent objects were produced at settings in that same permissive neighborhood \cite{gdino-issue84}. This pipeline's design deliberately trades that off for a single, human-tunable point of control (Section on \texttt{ZeroLatencyCalibrator}), but the dirt-road result is a concrete demonstration that box-level permissiveness and class-level confidence are not fully interchangeable safety nets: a proposal region can carry a confidence score high enough to clear a reasonable \texttt{conf} even when \texttt{box\_threshold} let it through only because nothing else in the image was a better match. Whether to raise \texttt{box\_threshold}/\texttt{text\_threshold} above 0.05, at the cost of losing some of the low-confidence real detections the calibrator is designed to rescue, is an open design decision, not a settled one.
+
+The practical rule for adding or editing a class, updated: write \texttt{names} as a normal comma-separated Python list, one entry per distinct phrasing you want Grounding DINO to search for independently, favoring concrete entities, poses, and viewing angles; treat vague scale or distance attributes as a red flag rather than a free recall boost, and lean on \texttt{max\_area} to catch the large, low-detail false positives that slip through when a described object simply is not there.
+
+\section{The motor: \texttt{new.py}}
+
+\subsection{\texttt{GroundingDINOMotor.\_\_init\_\_}}
+
+This is where both models actually get loaded, following the same pattern in both cases: a config defines the empty architecture, a checkpoint fills it with trained weights.
+
+Grounding DINO comes from \texttt{groundingdino.util.inference.load\_model}. Swin-B is its vision backbone, fused with a BERT text encoder inside a larger assembly, and the checkpoint holds trained weights for that whole assembly, not the backbone alone. \texttt{load\_model} reads a plain Python config file to build the model's exact shape, layer counts, hidden dimensions, which text encoder, then fills it with the checkpoint's trained weights. Both files are baked into the Docker image the pipeline ships in.
+
+SAM 2 (Hiera-L, its own hierarchical vision backbone, simpler and faster than Swin's windowed attention) follows the same config-then-weights split, but in two explicit steps instead of one call. Hydra's \texttt{initialize\_config\_dir} plus \texttt{build\_sam2} construct the empty architecture from a YAML config, with no checkpoint passed at that point. The weights load separately, two lines later, through a plain \texttt{torch.load} and \texttt{load\_state\_dict}.
+
+Both models end up as attributes on the motor object, \texttt{self.model} for Grounding DINO and \texttt{self.sam2\_predictor} for SAM 2, and every other method in the class is really just a different way of asking one of those two models a question.
+
+\texttt{self.device} is resolved once here, \texttt{"cuda"} if available and \texttt{"cpu"} otherwise, and every later use of mixed precision (Section~\ref{sec:masks}) follows that same variable instead of assuming a GPU is always there.
+
+\texttt{self.transform\_pipeline} is set up alongside Grounding DINO: it resizes each frame to the resolution the model was trained at, converts it to a tensor, and normalizes it with ImageNet's mean and standard deviation, the same statistics Swin-B saw during training, so every frame reaches the model in the scale it expects.
+
+\subsection{\texttt{extract\_raw\_boxes\_from\_image}: the detection call}
+
+This is the direct line into Grounding DINO. Rather than joining every class's names into one long caption and asking the model once, it loops over \texttt{class\_config} and calls \texttt{predict()} once per class, with that class's names as the only prompt:
+
+\begin{lstlisting}
+for cls_id_str, cls_data in class_config.items():
+    cls_id      = int(cls_id_str)
+    flat_prompt = " . ".join(cls_data["names"]).lower().strip() + "."
+    boxes, confidences, _ = predict(
+        model=self.model, image=image_tensor, caption=flat_prompt,
+        box_threshold=0.05, text_threshold=0.05, device=self.device
+    )
+\end{lstlisting}
+
+One prompt per class means a box can never be assigned to the wrong class by a phrase-matching heuristic downstream: the class id is known at the moment the box is produced, not inferred afterward. The cost is one extra forward pass per class per frame, accepted because a correct class label matters more here than raw speed. \texttt{box\_threshold} and \texttt{text\_threshold} stay deliberately permissive at 0.05: this function's job is to hand over every raw candidate, and the real gate is the per-class \texttt{conf} a human calibrates downstream in \texttt{Framework.py}, not a fixed cutoff here.
+
+\texttt{predict()} returns boxes normalized to the resized frame, not the frame's real size. \texttt{box\_convert} recovers the frame's actual proportions internally, but the function's own return value is converted back to normalized \texttt{cx, cy, w, h} before it leaves: \textbf{\texttt{extract\_raw\_boxes\_from\_image} returns three parallel arrays}, \texttt{out\_boxes} (normalized center-format boxes, 0--1, every class concatenated together), \texttt{out\_scores} (post-sigmoid confidence per box), and \texttt{out\_class\_ids} (the class id each box belongs to). No box is ever in absolute pixels by the time it leaves this function.
+
+No NMS runs inside this function. That suppression happens later in \texttt{Framework.py}, driven by the value the human calibrates per class, not a fixed constant here.
+
+\texttt{Framework.py} is the only caller, in two places: \texttt{ZeroLatencyCalibrator}'s live preview loop and \texttt{FrameworkOrchestrator}'s batch loop, both structured the same way. Each converts \texttt{out\_boxes} back to absolute pixel coordinates itself (\texttt{[x, y, w, h]}, top-left corner plus width/height, the format \texttt{cv2.dnn.NMSBoxes} expects), then filters per class: a boolean mask on \texttt{out\_class\_ids == cls\_id} combined with that class's calibrated \texttt{conf}, \texttt{max\_area}, \texttt{min\_y}, and \texttt{max\_y}, before finally running \texttt{cv2.dnn.NMSBoxes} with that class's own \texttt{conf}/\texttt{nms} values. The function itself never filters or suppresses anything; every one of those decisions is made by the caller, per class, from numbers a human calibrated.
+
+\subsection{\texttt{extract\_semantic\_embedding}: the frame fingerprint}
+\label{sec:embedding}
+
+The calibrator needs a way to rank candidate frames by how strongly a given class shows up in each one. The batch labeler needs something different but related: once calibration is done and the human is gone, a long run of footage will not all look like the handful of frames that were actually reviewed, lighting changes, the scene changes, something unfamiliar shows up, and the pipeline needs a way to notice that drift instead of labeling blind. Both problems reduce to the same question: turn one frame into one small vector, comparable across frames, and let distance between vectors stand in for visual similarity. This function is that vector.
+
+\begin{lstlisting}
+for cls_id, cls_data in class_config.items():
+    flat_prompt   = " . ".join(cls_data["names"]).lower().strip() + "."
+    outputs       = self.model(image_tensor[None], captions=[flat_prompt])
+    logits        = outputs["pred_logits"].squeeze(0).sigmoid()
+    max_scores, _ = torch.max(logits, dim=1)
+    _, topk_idx   = torch.topk(max_scores, k=min(10, max_scores.size(0)))
+    top_queries   = logits[topk_idx]
+    mean_query    = torch.mean(top_queries, dim=0)
+    per_class_energy.append(float(torch.linalg.norm(mean_query).item()))
+\end{lstlisting}
+
+\texttt{self.model(...)} does not return a tensor, it returns a dictionary, \texttt{\{"pred\_logits": ..., "pred\_boxes": ...\}}. This function reads only the first key. \texttt{pred\_logits} has shape \texttt{(900, 256)}: 900 is Grounding DINO's fixed number of object queries, its candidate detections before any filtering; 256 is the model's fixed maximum text length, padded to that size regardless of how short the actual prompt is. So \texttt{pred\_logits[i][j]} is one number: how well candidate query \texttt{i} matches token position \texttt{j} of this class's prompt. \texttt{.squeeze(0).sigmoid()} drops the batch dimension and maps every one of those 900 $\times$ 256 raw scores into 0--1.
+
+\texttt{torch.max(logits, dim=1)} collapses the 256 text positions down to one number per query, its best match against any word in the prompt, giving 900 scores. \texttt{torch.topk(..., k=10)} keeps the indices of the 10 highest-scoring queries. \texttt{top\_queries} is not those 10 scores, it is the 10 full 256-length rows behind them. Averaging those rows gives one 256-length vector, and its norm is the single number kept for this class. Repeat per class, and the result is one vector of length \texttt{num\_classes}, fixed regardless of how many name phrases any class's prompt carries.
+
+Two callers depend on that vector meaning the same thing every time it is computed. \texttt{ZeroLatencyCalibrator} calls it on every candidate frame while sampling reference buckets (Section~\ref{sec:threshold}), using it both to pick each bucket's winning frame and to fix the calibration centroids. \texttt{ActiveLabeler.evaluate\_frame} calls it on every incoming frame during the batch run and measures its distance to those same centroids to decide whether the frame gets full detection or gets routed to the ambiguity folder. A centroid and a later frame are only comparable if the exact same function produced both, which is why there is one \texttt{extract\_semantic\_embedding}, not a separate fast path for calibration and a separate one for the batch loop.
+
+That shared use is also why the vector has to be a fixed length in the first place, not just a convenient simplification. The first design concatenated each class's raw 256-length block instead of reducing it to one number, and that block's length depended on how many phrases that class's \texttt{names} list happened to carry. Editing a class's prompt after calibration would have silently changed the vector's shape, breaking every centroid comparison that came after. Reducing each class to one scalar removes that dependency: the vector's shape is fixed by \texttt{num\_classes}, never by prompt wording.
+
+The first design had a second, worse problem on top of the shape issue: it normalized each class's block to unit length before concatenating, which forces the whole vector's norm to always equal $\sqrt{\text{num classes}}$, a constant, regardless of what the frame actually shows. That normalize was also hiding a separate bug: \texttt{pred\_logits} are raw, pre-sigmoid scores, and this function was not calling \texttt{.sigmoid()} on them the way Grounding DINO's own \texttt{predict()} always does. Every frame's raw logits were large enough to overflow float32 once squared and summed for the norm, so every frame silently produced \texttt{inf}, and dividing that already-broken value by its own broken norm is what let \texttt{np.nan\_to\_num} quietly zero it back into something that looked plausible. Both bugs were only visible once this function ran against real footage on a GPU, not from reading the code. Adding \texttt{.sigmoid()} and reducing each class to a scalar fixed both at once: real images now return finite vectors whose pairwise distances are no longer identically zero.
+
+One more choice worth stating directly: this function calls \texttt{self.model(...)}, not the \texttt{predict()} wrapper \texttt{extract\_raw\_boxes\_from\_image} uses. \texttt{predict()} throws away every query below \texttt{box\_threshold} and spends time decoding surviving queries back into text phrases, work this function has no use for. It needs the full, unfiltered set of 900 queries so it can rank its own top 10 by score; it never looks at a box or a phrase.
+
+\subsection{\texttt{extract\_sam2\_masks}: from box to pixel mask}
+\label{sec:masks}
+
+This function turns each accepted box into a pixel mask. It calls \texttt{self.sam2\_predictor.set\_image(frame\_rgb)} exactly once per frame, which runs SAM 2's image encoder a single time and caches that embedding; every \texttt{.predict()} call afterward, one per box, reuses it, so the cost that scales with the number of boxes is only the lightweight prompt-and-decode step, not the encoder.
+
+\begin{lstlisting}
+if cls_id not in water_ids:
+    mask, _, _ = self.sam2_predictor.predict(
+        point_coords=None, point_labels=None,
+        box=np.array([box]), multimask_output=False
+    )
+    mask_results.append(mask)
+else:
+    point_coords = np.array([[cx, cy],
+        [x1+inset_x, y1+inset_y], [x2-inset_x, y1+inset_y],
+        [x1+inset_x, y2-inset_y], [x2-inset_x, y2-inset_y]], dtype=np.float32)
+    point_labels = np.array([1, 0, 0, 0, 0], dtype=np.int32)
+    masks, scores, _ = self.sam2_predictor.predict(
+        point_coords=point_coords, point_labels=point_labels,
+        box=np.array([box]), multimask_output=True
+    )
+    best_idx  = int(np.argmax(scores))
+    best_mask = masks[best_idx:best_idx+1]
+    mask_results.append(best_mask)
+\end{lstlisting}
+
+Every non-water class takes the default path: hand the box alone to SAM 2, ask for a single mask, keep it. Water, resolved the same way Section~\ref{sec:water} described, by name via \texttt{\_resolve\_water\_class\_ids}, never by class id, takes a different path because a box is a bad prompt for a puddle: its own corners usually sit on rock, mud, or pavement, not water. So the function builds five points instead, one positive at the box center and four negative inset 15\% from each corner, tells SAM 2 the center is the object and the corners are not, keeps the box only as a loose spatial guide, and asks for three candidate masks instead of one. An irregular puddle boundary is inherently more ambiguous than a car's, so there is no reason to trust a single forced answer; keeping the highest of SAM 2's own three confidence scores lets the model choose among genuinely different candidate boundaries instead of committing to whichever one comes out first. Either way, \texttt{mask\_results} ends up with one entry per box, always shaped \texttt{(1, H, W)}, the slice \texttt{masks[best\_idx:best\_idx+1]} on the water path exists specifically to preserve that batch dimension, so nothing downstream needs to know which path a given mask came from.
+
+Neither caller runs the solidity check inside this function. \texttt{ZeroLatencyCalibrator.run()} and \texttt{FrameworkOrchestrator.start\_pipeline()} (Section~\ref{sec:orchestrator}) both call \texttt{extract\_sam2\_masks} only after their own per-class \texttt{conf}/\texttt{max\_area}/\texttt{min\_y}/\texttt{max\_y} filtering and \texttt{cv2.dnn.NMSBoxes} have already cut the box list down; \texttt{max\_solidity} (Section~\ref{sec:water}) is applied by each caller afterward, on the contour it extracts from the mask this function hands back. That split holds for the same reason \texttt{class\_config} is the only interface between the two files (Section~2): this function's job is strictly box-to-mask, and geometry belongs to whoever asked for the mask, not to the function that produced it.
+
+Both paths run inside \texttt{torch.autocast(self.device, dtype=torch.bfloat16)}. That used to read \texttt{torch.autocast("cuda", ...)} unconditionally, which works fine on the GPU this pipeline normally runs on but would raise outright if the model ever ended up on CPU, since CUDA autocast demands an actual CUDA context. Following \texttt{self.device} instead means the same line is correct whichever device the motor actually loaded onto.
+
+\subsection{\texttt{calculate\_water\_visual\_score}}
+
+This function scores how water-like a region looks, purely from pixel appearance, no boxes or masks involved beyond the crop it is handed.
+
+\begin{lstlisting}
+gray_roi      = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY).astype(np.float32)
+texture_score = max(0.0, 1.0 - float(np.std(gray_roi)) / 50.0)
+
+hsv_roi            = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+v_mean             = float(np.mean(hsv_roi[:, :, 2])) / 255.0
+s_mean             = float(np.mean(hsv_roi[:, :, 1])) / 255.0
+reflectivity_score = v_mean * (1.0 - s_mean)
+
+std_color        = float(np.mean([np.std(roi[:, :, c]) for c in range(3)]))
+uniformity_score = max(0.0, 1.0 - std_color / 60.0)
+\end{lstlisting}
+
+Three sub-scores, averaged and clipped to \texttt{[0, 1]}. \texttt{texture\_score} rewards a low standard deviation in grayscale, a smooth patch over a busy, high-contrast one. \texttt{reflectivity\_score} rewards high brightness combined with low saturation in HSV, the signature of a glare-lit surface rather than a richly colored one. \texttt{uniformity\_score} rewards low variance across the raw BGR channels, closer to one flat color than a mix of textures. Each is a heuristic proxy, not a learned signal: a puddle tends to be smooth, reflective, and uniform; rock, mud, and foliage tend not to be.
+
+Nothing in \texttt{new.py} or \texttt{Framework.py} calls this function. It is not wired into \texttt{extract\_sam2\_masks}, not into either calibration or batch loop; searching every call site in both files turns up exactly one match, its own definition.
+
+That absence reads less like an oversight than an unfinished half of the water filter. \texttt{max\_solidity} (Section~\ref{sec:water}) rejects a water mask by its shape: a manhole cover or a paved rectangle gets thrown out because its contour sits too close to its own convex hull. It has nothing to say about a false positive with a genuinely irregular contour, damp shadow, bare dirt, uneven gravel, that is nothing like water in color or texture. \texttt{calculate\_water\_visual\_score} is built for exactly that complementary failure, appearance instead of outline, and the two look like they were meant to run together: one checks the shape, the other would check what is inside it. Until something actually calls it, though, it is a written but silent second half of the water filter, and every validated claim about water masking in this paper (Section~\ref{sec:masks} above) covers only the solidity half.
+
+\section{The orchestrator: \texttt{Framework.py}}
+
+\subsection{\texttt{ProfileConfig}: what gets remembered}
+\label{sec:profile}
+
+A profile is four fields: \texttt{video\_path}, \texttt{class\_config}, a list of \texttt{centroids}, and \texttt{confidence\_threshold}. \texttt{\_\_post\_init\_\_} does one small but load-bearing thing: it coerces every key in \texttt{class\_config} to \texttt{int}. JSON has no integer keys, only strings, so a profile round-tripped through \texttt{save()} and \texttt{load\_or\_default()} would otherwise come back with \texttt{class\_config} keyed by \texttt{"0"}, \texttt{"1"} instead of \texttt{0}, \texttt{1}, breaking every downstream comparison that assumes an int key, \texttt{data["class\_ids"] == cls\_id}, \texttt{class\_config[cls\_target]}, and more. This one line is what makes the file on disk behave like the same dictionary that came out of Python.
+
+\texttt{load\_or\_default} reads the saved profile back, or, on any exception, silently returns fresh defaults from \texttt{DEFAULT\_CLASS\_CONFIG}. The \texttt{except Exception} is broad on purpose: a missing file (first run), a malformed file, and a genuinely corrupted file are all treated identically, fall back and proceed. That simplicity has a cost the code never surfaces: if a real, already-calibrated profile gets corrupted after the fact, this catch swallows it exactly the way it swallows "no file yet," and there is no signal anywhere that a working session was silently discarded rather than simply not found.
+
+\texttt{save()} writes the same four fields to \texttt{optimal\_profile.json}. This one file is the entire bridge between "we calibrated once" and "we can now run this on the rest of the batch unattended", and it is also, in practice, a footgun: a leftover \texttt{optimal\_profile.json} from a test or a different source sits in the same working directory and gets picked up silently by the next real run, skipping calibration entirely, since \texttt{FrameworkOrchestrator} (Section~\ref{sec:orchestrator}) only recalibrates when the loaded profile has no centroids.
+
+\subsection{\texttt{ZeroLatencyCalibrator}: where the human comes in}
+
+\texttt{\_extract\_frames\_energy} picks the small set of reference frames the rest of calibration runs on. It first fixes \texttt{bucket\_size = max(1, total\_frames // k)}, guarding the one case that used to crash outright: a source shorter than \texttt{k} frames would otherwise make \texttt{bucket\_size} zero and produce an empty range on every iteration.
+
+\begin{lstlisting}
+target_idx = i % n_classes
+energies   = np.array([c[0] for c in candidates])
+floor      = np.median(energies)
+pool       = [c for c in candidates if c[0] >= floor] or candidates
+
+if not reference_vectors:
+    best_frame, best_vec = max(
+        ((f, v) for _, f, v in pool), key=lambda fv: fv[1][target_idx]
+    )
+else:
+    def novelty(vec):
+        return min(np.linalg.norm(vec - ref) for ref in reference_vectors)
+    best_frame, best_vec = max(
+        ((f, v) for _, f, v in pool),
+        key=lambda fv: (fv[1][target_idx], novelty(fv[1]))
+    )
+\end{lstlisting}
+
+Each bucket \texttt{i} is assigned a class to champion, round robin over \texttt{class\_config} (\texttt{target\_idx = i \% n\_classes}), so a rare class such as water gets guaranteed dedicated buckets instead of having to out-compete person or car for attention in every bucket. Within a bucket, candidates below the bucket's own median overall energy are dropped first, then the winner is whichever remaining candidate scores highest specifically on its bucket's assigned class. An earlier version simply took the single highest-energy frame per bucket, no per-class targeting, no novelty; on real footage it produced visibly repetitive reference frames, the original complaint that started this whole line of work.
+
+The tie-break is worth reading carefully, because it does less than the surrounding comment in the code claims. \texttt{max(..., key=lambda fv: (fv[1][target\_idx], novelty(fv[1])))} sorts lexicographically: Python only looks at \texttt{novelty} when two candidates have an exactly equal \texttt{target\_idx} energy, bit for bit. Two different frames producing an identical floating-point energy is rare with continuous model output, except in the one case this whole mechanism claims to handle: a static or near-frozen camera, where two frames really can decode to numerically identical logits. So novelty is not a general diversity nudge among close-but-different candidates, it only ever fires on literal duplicates. That narrower behavior still does something, but it is not quite the "keeps the reference set from converging on near-duplicate frames when the scene is mostly static" mechanism the code's own docstring describes for it. This observation comes from reading the code, not from running it against real footage the way the rest of this function has been.
+
+If every single bucket comes up empty, a very short or uniformly dark source, the function falls back to evenly spaced sampling with no quality filter, rather than handing \texttt{run()} an empty frame cache. That fallback is coarse but total: it does not distinguish "one bucket was empty" from "every bucket was empty." A source where three of ten buckets happen to have no candidate clearing the quality filter (mean brightness above 20, variance above 200) still ends up with seven reference frames from the other buckets, silently and with no fallback, since only a source where every single bucket fails at once trips the evenly-spaced path.
+
+The frames this function selects, and the \texttt{reference\_vectors} it fixes alongside them, are what \texttt{run()} turns into the interactive calibration session, the human tunes \texttt{conf}/\texttt{nms}/etc. against exactly these frames and no others, and what \texttt{ProfileConfig.save} later writes to disk as \texttt{centroids}. Every later call to \texttt{ActiveLabeler.evaluate\_frame} (Section~\ref{sec:active-labeler}) measures distance against these same vectors, so a decision made once here, about which handful of frames the human even sees, propagates unchanged into every frame the batch loop judges long after calibration ends.
+
+\subsubsection{Deriving \texttt{confidence\_threshold} instead of guessing it}
+\label{sec:threshold}
+
+Every candidate frame seen while sampling buckets, not just the k winners, has its distance to the nearest selected centroid recorded. Once calibration finishes, \texttt{confidence\_threshold} is set to the 95th percentile of that distribution:
+
+\begin{lstlisting}
+if reference_vectors and all_candidate_vecs:
+    ref_arr = np.array(reference_vectors)
+    nearest_dists = [
+        float(np.min(np.linalg.norm(ref_arr - v, axis=1)))
+        for v in all_candidate_vecs
+    ]
+    self.config.confidence_threshold = float(np.percentile(nearest_dists, 95))
+\end{lstlisting}
+
+This replaces a hardcoded guess of 0.85. Checked directly against real footage (60 frames spread across a 474-image capture, compared to real calibrated centroids), 0.85 accepted 100\% of frames, and so did 0.35 and 0.25; real distances for genuinely different frames from the same source topped out around 0.18. The hardcoded value was not slightly loose, it was a complete no-op: the similarity gate had never rejected a single frame in practice, on any footage, since the day it was written. Setting the threshold to the 95th percentile of frames actually seen during calibration means the gate now accepts the bulk of in-distribution footage by construction and routes the genuine tail, roughly the most atypical 5\%, to the ambiguity folder for review instead of guessing blind in either direction.
+
+\subsection{\texttt{ActiveLabeler}: deciding when to bother}
+\label{sec:active-labeler}
+
+\texttt{evaluate\_frame} is a single gate: given a frame, is it worth running full detection on. If a profile has no centroids at all, it returns \texttt{True} unconditionally, no calibration data means nothing to compare against, so the gate fails open rather than blocking every frame with nothing to judge them by. Otherwise it computes the same \texttt{extract\_semantic\_embedding} vector used during calibration, measures its distance to the nearest saved centroid, and passes the frame if that distance is at or under \texttt{self.threshold}.
+
+\texttt{self.threshold} reads \texttt{confidence\_threshold} straight from the profile JSON, the value \texttt{ZeroLatencyCalibrator} derived from real data (Section~\ref{sec:threshold}), not the constructor argument. That argument only matters for a profile saved before the field existed at all; \texttt{FrameworkOrchestrator.start\_pipeline} still passes it explicitly as \texttt{confidence\_threshold=0.85}, the same value Section~\ref{sec:threshold} showed was a complete no-op on real footage, but by this point that number is provably inert in the normal path: every profile the current calibrator produces already carries its own derived threshold, so the 0.85 default only ever activates for a profile file old enough to predate it.
+
+This gate runs once per frame, before anything else, in \texttt{FrameworkOrchestrator}'s loop (Section~\ref{sec:orchestrator}), and that ordering is the entire payoff of building \texttt{extract\_semantic\_embedding} in the first place: a frame that fails it never reaches \texttt{extract\_raw\_boxes\_from\_image} or \texttt{extract\_sam2\_masks} at all. This is not just a labeling decision, it is the difference between one cheap embedding pass and the full per-class Grounding DINO plus SAM 2 cost, skipped entirely for whatever fraction of the batch the profile judges unfamiliar.
+
+\subsection{\texttt{FrameworkOrchestrator}: the batch loop}
+\label{sec:orchestrator}
+
+This is the single entry point, called once from \texttt{\_\_main\_\_} on whatever path \texttt{run.sh} passes in. It loads a saved profile via \texttt{ProfileConfig.load\_or\_default} (Section~\ref{sec:profile}), and only runs the full interactive \texttt{ZeroLatencyCalibrator} session if that profile came back with no centroids: an existing, already-calibrated profile skips the human entirely.
+
+For a folder source it walks every file in sorted order, stride 1. For a video it reads every single frame with \texttt{cap.read()} regardless, video capture has no way to skip a frame without decoding it first, and only keeps the ones where \texttt{frame\_idx\_real \% stride == 0}, with \texttt{stride} set to roughly two frames per second of source video. Every frame the video path discards this way was still fully decoded before being thrown away; the stride saves detection cost, not decode cost.
+
+For every frame that survives \texttt{labeler.evaluate\_frame} (Section~\ref{sec:active-labeler}), the sequence described piecemeal across earlier sections runs together for the first time here: raw boxes and scores from \texttt{extract\_raw\_boxes\_from\_image}, per-class \texttt{conf}/\texttt{max\_area}/\texttt{min\_y}/\texttt{max\_y} filtering plus \texttt{cv2.dnn.NMSBoxes}, masks from \texttt{extract\_sam2\_masks}, a \texttt{max\_solidity} check per mask (Section~\ref{sec:water}), and a polygon from the mask's largest contour written out in YOLO-segmentation format.
+
+One filter appears here that is not documented anywhere else and is not part of \texttt{class\_config}: \texttt{if real\_area > 300}, a hardcoded pixel-count floor on the contour, applied before a polygon is accepted at all. It is exactly the kind of magic number this paper's own thesis argues against: ungrounded in any measurement described here, uncalibrated by the human, absent from the interactive session entirely (\texttt{ZeroLatencyCalibrator.run} has no equivalent check), and never yet run past the same critical eye that \texttt{confidence\_threshold} or the NMS cap were.
+
+A second detail is inert rather than live: \texttt{final\_config.class\_config[str(cls\_target) if str(cls\_target) in final\_config.class\_config else cls\_target]} checks whether a string key is present in a dictionary that \texttt{ProfileConfig.\_\_post\_init\_\_} (Section~\ref{sec:profile}) guarantees is keyed entirely by \texttt{int}. That check can never be true, so the ternary always resolves to \texttt{cls\_target}, the int, and always has. It costs nothing at runtime and changes nothing, dead code, not a bug, but dead code that reads as if it is doing something.
+
+A frame that fails the similarity gate gets an image saved to the ambiguity folder (Section~\ref{sec:output}), a deliberate improvement over silently dropping it. A frame that passes the gate but produces zero accepted polygons, every box filtered out by \texttt{conf}, every mask rejected by \texttt{max\_area}, \texttt{max\_solidity}, or the 300-pixel floor above, is only printed to the console and nothing is written to disk. The paper's own stated goal for the ambiguity folder, so a mismatch between the profile and a given video is something you can go look at, not something that just quietly shrinks your dataset, holds for the similarity case and not for this one: a frame familiar enough to run full detection on, that still yielded nothing, leaves no trace at all.
+
+\section{Where Grounding DINO and SAM 2 actually enter the pipeline}
+
+Every call into either model funnels through the motor, and only through the motor:
+
+\begin{itemize}[leftmargin=*]
+    \item \textbf{Into Grounding DINO}: \texttt{extract\_raw\_boxes\_from\_image} and \texttt{extract\_semantic\_embedding} are the only two places that call \texttt{predict()} or \texttt{self.model(...)} directly.
+    \item \textbf{Into SAM 2}: \texttt{extract\_sam2\_masks} is the only function that calls \texttt{self.sam2\_predictor.predict()}.
+\end{itemize}
+
+Neither \texttt{ZeroLatencyCalibrator} nor \texttt{FrameworkOrchestrator} know anything about Grounding DINO's text encoder, SAM 2's prompt encoder, or either model's internal representation. That boundary is what let every fix in this paper stay contained inside \texttt{new.py}, without the orchestrator's calibration or gating logic ever needing to change shape.
+
+\section{Output contract}
+\label{sec:output}
+
+A finished run leaves three things behind:
+
+\begin{itemize}[leftmargin=*]
+    \item \texttt{dataset\_final/labels/*.txt}, one YOLO-segmentation line per detected instance, class id followed by a normalized polygon.
+    \item \texttt{dataset\_final/annotated/*\_viz.jpg}, the same frame with contours drawn on, for a human to sanity-check without opening a label file.
+    \item \texttt{ambiguity/*.jpg}, frames the similarity gate rejected, kept instead of discarded.
+\end{itemize}
+
+\section{Empirical validation on real hardware}
+
+Everything described above as "fixed" was checked by actually loading both models on a real GPU and running them against a real folder of GoPro captures, not just read and reasoned about. This mattered: the constant-norm bug in \texttt{extract\_semantic\_embedding} looked, from the code alone, like it degraded gracefully; running it revealed it produced literal \texttt{inf} on every single frame, one layer deeper than the bug we thought we were fixing.
+
+The validation covered three things directly. First, that the diversity-aware bucket selection produces genuinely different reference frames on real data, confirmed by computing pairwise distances between four selected centroids (0.109 to 0.279, none collapsed to a duplicate). Second, that the derived \texttt{confidence\_threshold} actually filters something, confirmed by the percentile sweep described in Section~\ref{sec:threshold}. Third, that the full batch loop runs end to end without crashing and produces a coherent, countable output: on a 24-frame sample, 22 frames were auto-labeled (1 to 14 polygons each), 2 were routed to the ambiguity folder, and the labeled polygons split across classes in a distribution plausible for street footage.
+
+\section{Limitations and what remains open}
+
+None of the validation above looked at a single labeled image with human eyes. Every check in this paper is structural: vector norms, pairwise distances, file counts, exit codes. Whether the boxes Grounding DINO draws are actually well placed on this specific footage, and whether the \texttt{conf}/\texttt{nms}/\texttt{max\_area} defaults are anywhere near right for it, is a question only a human looking at \texttt{annotated/*.jpg} can answer, and that is exactly what the interactive calibrator (Section on \texttt{ZeroLatencyCalibrator}) exists to do. Running the pipeline without a human tuning it live, as every check in this paper did, tests the machinery, not the labels it produces.
+
+A handful of other things are known, named, and deliberately left open rather than fixed blind:
+
+\begin{itemize}[leftmargin=*]
+    \item \texttt{k}, the number of calibration reference frames, is still a fixed constant rather than something derived from how much a given source actually varies. The right fix is the same idea as Section~\ref{sec:threshold} applied to \texttt{k} itself: keep adding buckets, spread across the full timeline, until the marginal gain in coverage drops below a relative threshold, rather than committing to a number up front.
+    \item Whether \texttt{optimal\_profile.json} actually persists across separate invocations of the production entrypoint (\texttt{run.sh}, which does not pin a working directory the way our test harness did) has not been confirmed.
+    \item \texttt{sam2\_model.load\_state\_dict(sd, strict=False)} has never actually been checked for missing or unexpected keys; it may be loading cleanly, or it may be silently dropping part of the checkpoint.
+    \item All empirical validation in this session exercised the folder-input code path. The video-input path (sequential \texttt{cv2.VideoCapture} reads, stride-based skipping) shares most of its logic but was not run.
+    \item Per-frame cost was never benchmarked against a full-length batch; everything measured here was on samples of a few dozen frames.
+    \item \texttt{box\_threshold}/\texttt{text\_threshold} remain at a permissive 0.05/0.05 (Section~\ref{sec:prompt-lit}), well below the authors' own 0.35/0.25 defaults. Removing the vague attribute phrases and tightening \texttt{max\_area} addressed the one false positive this pipeline actually produced and caught on inspection; whether other, less obvious false positives are still slipping through at this permissiveness has not been checked, because doing so requires the same thing every other open item here does: a human looking at real output.
+\end{itemize}
+
+\section{Conclusion}
+
+The pipeline's core idea is small: detection thresholds are not universal constants, they are properties of a specific scene, and the fastest way to get them right is to let a human tune them against a live SAM 2 preview instead of guessing blind. What this session added is the same idea applied one level deeper: the numbers that decide \emph{which frames the human even gets to see}, and which frames the batch loop trusts once the human is gone, should not be guessed either. Every hardcoded constant we found this way turned out to be either doing nothing (\texttt{confidence\_threshold}) or actively wrong (the constant-norm embedding, the capped NMS, the CUDA-only autocast), and every one of them only revealed itself by actually running the code against real data. The same discipline applies to the prompts themselves: adding phrases without checking them against real output, and against what the published literature already says about how this specific model fails, produced a road labeled as a person. \texttt{new.py} keeps that principle enforceable by making every method driven entirely by the class config it is handed, with no class id, class name, or device ever hardcoded into the detection or segmentation logic itself. \texttt{Framework.py} turns one calibration session into a profile, and that profile is what lets the rest of a batch run unattended -- for the frames it actually covers, and visibly, honestly not for the ones it does not.
+
+\begin{thebibliography}{9}
+
+\bibitem{groundingdino-paper}
+Liu, S., Zeng, Z., Ren, T., Li, F., Zhang, H., Yang, J., Li, C., Yang, J., Su, H., Zhu, J., and Zhang, L.
+\textit{Grounding DINO: Marrying DINO with Grounded Pre-Training for Open-Set Object Detection.}
+ECCV 2024. arXiv:2303.05499.
+\url{https://arxiv.org/abs/2303.05499}
+
+\bibitem{groundingdino-readme}
+IDEA-Research.
+\textit{GroundingDINO -- Official Implementation, README.}
+GitHub repository, accessed 2026-07-07.
+\url{https://github.com/IDEA-Research/GroundingDINO/blob/main/README.md}
+
+\bibitem{hf-grounding-dino}
+Hugging Face.
+\textit{Grounding DINO -- Transformers Model Documentation.}
+Accessed 2026-07-07.
+\url{https://huggingface.co/docs/transformers/en/model_doc/grounding-dino}
+
+\bibitem{gdino-issue84}
+Kuipers, R. et al.
+\textit{Many false positives.}
+IDEA-Research/GroundingDINO, GitHub Issue \#84, accessed 2026-07-07.
+\url{https://github.com/IDEA-Research/GroundingDINO/issues/84}
+
+\bibitem{gdino-sam-annotation-study}
+\textit{Segment Anything Model for automated image data annotation: empirical studies using text prompts from Grounding DINO.}
+arXiv:2406.19057.
+\url{https://arxiv.org/abs/2406.19057}
+
+\bibitem{entity-attribute-false-positives}
+\textit{Compositional Text-to-Image Synthesis with Attention Map Control of Diffusion Models.}
+arXiv:2305.13921.
+\url{https://arxiv.org/abs/2305.13921}
+
+\end{thebibliography}
+
+\end{document}
