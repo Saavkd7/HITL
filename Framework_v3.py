@@ -1,0 +1,463 @@
+# ==========================================
+# Framework_v3.py (V3 — uses new_v3's tiled/SAHI-style GroundingDINO inference)
+#
+# Identical to Framework.py except:
+#   1. Imports new  as the backend.
+#   2. Both box-extraction call sites use
+#      extract_raw_boxes_from_image_sliced() instead of
+#      extract_raw_boxes_from_image() — 5 overlapping tiles + 1 full-frame
+#      pass, merged per-class with NMS, to recover small/distant
+#      people and cars that the original 800px-max resize was destroying.
+# Framework.py and new.py are untouched.
+# ==========================================
+import os
+import cv2
+import json
+import numpy as np
+from dataclasses import dataclass, field
+import sys
+import torch
+from pathlib import Path
+
+try:
+    import new_v3 as backend_dino
+    print(" Backend 'new_v3.py' (V3, tiled inference) Loaded Successfully.")
+except ImportError as e:
+    sys.exit(f" ERROR: Could not load 'new_v3'. Detail: {e}")
+
+# ==========================================
+# 2. DATA STRUCTURE
+# ==========================================
+@dataclass
+class ProfileConfig:
+    video_path: str
+    class_config: dict = field(default_factory=lambda: backend_dino.DEFAULT_CLASS_CONFIG.copy())
+    centroids: list = field(default_factory=list)
+
+    def __post_init__(self):
+        if self.class_config:
+            # Ensure keys are integers for processing
+            self.class_config = {int(k): v for k, v in self.class_config.items()}
+
+    @classmethod
+    def load_or_default(cls, filepath, video_path):
+        try:
+            with open(filepath, 'r') as f:
+                data = json.load(f)
+                return cls(**data)
+        except Exception:
+            return cls(video_path=video_path, class_config=backend_dino.DEFAULT_CLASS_CONFIG.copy())
+
+    def save(self, filepath="optimal_profile.json"):
+        Path(filepath).parent.mkdir(parents=True, exist_ok=True)
+        with open(filepath, 'w') as f:
+            json.dump({
+                "video_path": self.video_path,
+                "class_config": self.class_config,
+                "centroids": self.centroids
+            }, f, indent=4)
+
+COLOR_PALETTE = [(0, 255, 0), (0, 165, 255), (255, 0, 255), (255, 255, 0), (0, 0, 255)]
+
+# ==========================================
+# 3. THE CALIBRATOR (VIEWER WITH SAM 2)
+# ==========================================
+class ZeroLatencyCalibrator:
+    def __init__(self, engine, config):
+        self.engine, self.config, self.cache = engine, config, []
+
+    def _extract_frames_energy(self, source_path, k):
+        """
+        🚀 Sampling Energy cubics (Replaces K-Means)
+        Supports both videos and folders.
+        """
+        final_image_selection = []
+        reference_vectors = []
+        anchor_counter = 0
+
+        is_folder = os.path.isdir(source_path)
+
+        if is_folder:
+            files = sorted([
+                os.path.join(source_path, f)
+                for f in os.listdir(source_path)
+                if f.lower().endswith(('.jpg', '.jpeg', '.png', '.bmp'))
+            ])
+            total_frames = len(files)
+            if total_frames == 0:
+                sys.exit(f"❌ Folder {source_path} contains no valid images.")
+        else:
+            cap = cv2.VideoCapture(source_path)
+            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+        bucket_size = total_frames // k
+        print(f"Sampling source in {k} buckets (MAX-ENERGY SELECTION)...")
+
+        for i in range(k):
+            start, end = i * bucket_size, (i + 1) * bucket_size
+            max_score, best_frame, best_vec = -1, None, None
+
+            # Step calculation for sampling density
+            step = max(1, (end - start) // 5) if is_folder else 30
+
+            for idx in range(start, end, step):
+                if idx >= total_frames: continue
+
+                if is_folder:
+                    frame = cv2.imread(files[idx])
+                    if frame is None: continue
+                else:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+                    ret, frame = cap.read()
+                    if not ret: continue
+
+                # Filter out low-quality/dark frames
+                if cv2.mean(frame)[0] < 20 or np.var(frame) < 200: continue
+
+                vec = self.engine.extract_semantic_embedding(frame, self.config.class_config)
+                energy = np.linalg.norm(vec)
+
+                anchor_counter += 1
+                if anchor_counter % 50 == 0:
+                    print(f"   [VRAM SECURE] Extracted {anchor_counter} TIGHT FUSION anchors...")
+
+                if energy > max_score:
+                    max_score, best_frame, best_vec = energy, frame.copy(), vec
+
+            if best_frame is not None:
+                final_image_selection.append(best_frame)
+                reference_vectors.append(best_vec.tolist())
+
+        if not is_folder: cap.release()
+
+        self.config.centroids = reference_vectors
+        return final_image_selection
+
+    def run(self, video_path, k=5):
+        frames = self._extract_frames_energy(video_path, k=k)
+        print(f"\n🔬 Caching tensors for {len(frames)} frames (V3: 5 tiles + 1 full pass each)...")
+
+        for f in frames:
+            b_norm, scores, c_ids = self.engine.extract_raw_boxes_from_image_sliced(f, self.config.class_config)
+            h, w = f.shape[:2]
+            # Convert normalized boxes to absolute coordinates
+            b_abs = [
+                [int((xc-bw/2)*w), int((yc-bh/2)*h), int(bw*w), int(bh*h)]
+                for xc, yc, bw, bh in b_norm
+            ] if len(b_norm) > 0 else []
+
+            self.cache.append({
+                "frame": f,
+                "boxes_abs": np.array(b_abs),
+                "scores": scores,
+                "class_ids": c_ids
+            })
+
+        class_list = list(self.config.class_config.keys())
+        frame_idx, active_cls_index = 0, 0
+
+        while True:
+            data, active_cls_id, total_detected = self.cache[frame_idx], class_list[active_cls_index], 0
+            img = data["frame"].copy()
+            h, w = img.shape[:2]
+
+            sam_boxes = []
+            sam_colors = []
+            sam_names = []
+            sam_classes = []
+
+            for cls_id in class_list:
+                cfg = self.config.class_config[cls_id]
+                areas = (data["boxes_abs"][:, 2] * data["boxes_abs"][:, 3]) / (w * h) if len(data["boxes_abs"]) > 0 else np.array([])
+                y_cents = (data["boxes_abs"][:, 1] + (data["boxes_abs"][:, 3] / 2)) / h if len(data["boxes_abs"]) > 0 else np.array([])
+
+                mask = (data["class_ids"] == cls_id) & (data["scores"] >= cfg["conf"]) & \
+                       (areas <= cfg["max_area"]) & (y_cents >= cfg["min_y"]) & (y_cents <= cfg["max_y"])
+
+                c_boxes, c_scores = data["boxes_abs"][mask], data["scores"][mask]
+                indices = cv2.dnn.NMSBoxes(
+                    bboxes=c_boxes.tolist(),
+                    scores=c_scores.tolist(),
+                    score_threshold=cfg["conf"],
+                    nms_threshold=cfg["nms"]
+                )
+
+                if len(indices) > 0:
+                    for idx in indices.flatten():
+                        bx, by, bw_b, bh_b = c_boxes[idx]
+                        x1, y1, x2, y2 = bx, by, bx + bw_b, by + bh_b
+                        sam_boxes.append([x1, y1, x2, y2])
+                        color = COLOR_PALETTE[cls_id % len(COLOR_PALETTE)]
+                        sam_colors.append(color)
+                        prefix = ">> " if cls_id == active_cls_id else ""
+                        sam_names.append(f"{prefix}{cfg['names'][0]}")
+                        sam_classes.append(cls_id)
+                        total_detected += 1
+
+            if sam_boxes:
+                masks = self.engine.extract_sam2_masks(data["frame"], sam_boxes, sam_classes)
+                overlay = img.copy()
+                for i, mask_single in enumerate(masks):
+                    cls_target = sam_classes[i]
+                    cfg_class = self.config.class_config[cls_target]
+                    solidity_limit = cfg_class.get("max_solidity", 1.0)
+
+                    m = mask_single[0] if mask_single.ndim == 3 else mask_single
+                    color = sam_colors[i]
+
+                    contours, _ = cv2.findContours(m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                    if contours:
+                        main_cnt = max(contours, key=cv2.contourArea)
+
+                        real_area = cv2.contourArea(main_cnt)
+                        hull = cv2.convexHull(main_cnt)
+                        hull_area = cv2.contourArea(hull)
+                        live_solidity = (real_area / hull_area) if hull_area > 0 else 1.0
+
+                        if live_solidity > solidity_limit:
+                            continue
+
+                        overlay[m.astype(bool)] = color
+                        cv2.drawContours(img, [main_cnt], -1, color, 2)
+                        x, y, _, _ = cv2.boundingRect(main_cnt)
+                        cv2.putText(img, f"{sam_names[i]} (Sol: {live_solidity:.2f})",
+                                    (x, max(y - 5, 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+
+                img = cv2.addWeighted(overlay, 0.4, img, 0.6, 0)
+
+            # CONTROL PANEL UI
+            panel = np.zeros((280, 600, 3), dtype=np.uint8)
+            cfg = self.config.class_config[active_cls_id]
+            solidity_str = f"{cfg.get('max_solidity', 1.0):.2f}" if "max_solidity" in cfg else "N/A"
+
+            cv2.putText(panel, f"Frame: {frame_idx+1}/{len(self.cache)} | Dets: {total_detected}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+            cv2.putText(panel, f"FOCUS: [{cfg['names'][0].upper()}] (TAB)", (10, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.7, COLOR_PALETTE[active_cls_id % len(COLOR_PALETTE)], 2)
+            cv2.putText(panel, f"  [W/S] CONF: {cfg['conf']:.2f} | [E/D] NMS: {cfg['nms']:.2f}", (10, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 1)
+            cv2.putText(panel, f"  [R/F] MAX AREA: {cfg['max_area']:.2f}", (10, 140), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 1)
+            cv2.putText(panel, f"  [T/G] MIN Y: {cfg['min_y']:.2f} | [Y/H] MAX Y: {cfg['max_y']:.2f}", (10, 170), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 1)
+            cv2.putText(panel, f"  [U/J] MAX SOLIDITY: {solidity_str}", (10, 210), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (100, 200, 255), 2)
+
+            cv2.imshow("Omnipotent Physics Calibrator V3 - VIEWER", cv2.resize(img, (1280, 720)))
+            cv2.imshow("Omnipotent Physics Calibrator V3 - CONTROLS", panel)
+
+            k = cv2.waitKey(0) & 0xFF
+            if k == 9: # TAB
+                active_cls_index = (active_cls_index + 1) % len(class_list)
+            elif k == ord('w'): cfg["conf"] = min(0.99, cfg["conf"] + 0.02)
+            elif k == ord('s'): cfg["conf"] = max(0.01, cfg["conf"] - 0.02)
+            elif k == ord('e'): cfg["nms"] = min(0.99, cfg["nms"] + 0.05)
+            elif k == ord('d'): cfg["nms"] = max(0.01, cfg["nms"] - 0.05)
+            elif k == ord('r'): cfg["max_area"] = min(1.00, cfg["max_area"] + 0.02)
+            elif k == ord('f'): cfg["max_area"] = max(0.01, cfg["max_area"] - 0.02)
+            elif k == ord('t'): cfg["min_y"] = min(1.00, cfg["min_y"] + 0.05)
+            elif k == ord('g'): cfg["min_y"] = max(0.00, cfg["min_y"] - 0.05)
+            elif k == ord('y'): cfg["max_y"] = min(1.00, cfg["max_y"] + 0.05)
+            elif k == ord('h'): cfg["max_y"] = max(0.00, cfg["max_y"] - 0.05)
+            elif k == ord('u'):
+                if "max_solidity" in cfg: cfg["max_solidity"] = min(1.00, cfg["max_solidity"] + 0.02)
+            elif k == ord('j'):
+                if "max_solidity" in cfg: cfg["max_solidity"] = max(0.01, cfg["max_solidity"] - 0.02)
+            elif k in [83, ord('l')]: # Arrow Right or L
+                frame_idx = (frame_idx + 1) % len(self.cache)
+            elif k in [81, ord('h')]: # Arrow Left or H
+                frame_idx = (frame_idx - 1) % len(self.cache)
+            elif k == 13 or k in [ord('q'), ord('Q')]: # ENTER or Q
+                break
+
+        cv2.destroyAllWindows()
+        return self.config
+
+# ==========================================
+# 4. THE GUARDIAN (Active Labeler)
+# ==========================================
+class ActiveLabeler:
+    def __init__(self, profile_json_path, engine, confidence_threshold=0.85):
+        self.engine = engine
+        self.threshold = confidence_threshold
+        with open(profile_json_path, 'r') as f:
+            data = json.load(f)
+        self.centroids = np.array(data.get("centroids", []))
+        self.class_config = data.get("class_config", {})
+
+    def evaluate_frame(self, frame) -> bool:
+        if len(self.centroids) == 0: return True
+        frame_features = self.engine.extract_semantic_embedding(frame, self.class_config)
+        distances = np.linalg.norm(self.centroids - frame_features, axis=1)
+        return np.min(distances) <= self.threshold
+
+# ==========================================
+# 5. THE ORCHESTRATOR (Dataset Factory)
+# ==========================================
+class FrameworkOrchestrator:
+    def __init__(self, source_path, frames_dir, dataset_dir):
+        self.vp, self.fd, self.dd = source_path, frames_dir, dataset_dir
+        os.makedirs(frames_dir, exist_ok=True)
+        os.makedirs(dataset_dir, exist_ok=True)
+
+        self.dino = backend_dino.GroundingDINOMotor()
+        self.base_config = ProfileConfig(video_path=self.vp)
+
+    def start_pipeline(self):
+        print("="*60)
+        print(f"{'🚀 PURE BOX-TO-MASK PIPELINE — V3 (SAHI TILED)':^60}")
+        print("="*60)
+        print(f"{'DEVELOPED BY: Saavkd7':^60}")
+        print(f"{'EMAIL: saavedrosky70@gmail.com':^60}")
+        print(f"{'PHONE: +39 351 586 1652':^60}")
+        print("="*60 + "\n")
+
+        json_path = "optimal_profile.json"
+        final_config = ProfileConfig.load_or_default(json_path, self.vp)
+
+        if not final_config.centroids:
+            final_config = ZeroLatencyCalibrator(self.dino, self.base_config).run(self.vp, k=10)
+            final_config.save(json_path)
+
+        print("\n🧠 STARTING PHASE 2: INSTANCE SEGMENTATION EXPORT (V3: 5 tiles + 1 full pass)...")
+        labeler = ActiveLabeler(json_path, self.dino, confidence_threshold=0.85)
+
+        os.makedirs(os.path.join(self.dd, "labels"), exist_ok=True)
+        os.makedirs(os.path.join(self.dd, "annotated"), exist_ok=True)
+
+        is_folder = os.path.isdir(self.vp)
+
+        if is_folder:
+            files = sorted([
+                os.path.join(self.vp, f)
+                for f in os.listdir(self.vp)
+                if f.lower().endswith(('.jpg', '.jpeg', '.png', '.bmp'))
+            ])
+            total_frames = len(files)
+            stride = 1
+        else:
+            cap = cv2.VideoCapture(self.vp)
+            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            # Set stride to process every 0.5 seconds of video
+            stride = max(1, int(cap.get(cv2.CAP_PROP_FPS) * 0.5))
+            video_stem = Path(self.vp).stem
+
+        frame_idx_real, dataset_id = 0, 0
+
+        while frame_idx_real < total_frames:
+            if is_folder:
+                frame = cv2.imread(files[frame_idx_real])
+                if frame is None:
+                    frame_idx_real += 1
+                    continue
+                base_name = Path(files[frame_idx_real]).stem
+            else:
+                ret, frame = cap.read()
+                if not ret: break
+                if frame_idx_real % stride != 0:
+                    frame_idx_real += 1
+                    continue
+                base_name = f"{video_stem}_{dataset_id:06d}"
+
+            if labeler.evaluate_frame(frame):
+                b_norm, scores, c_ids = self.dino.extract_raw_boxes_from_image_sliced(frame, final_config.class_config)
+
+                if len(b_norm) > 0:
+                    h, w = frame.shape[:2]
+                    b_abs = np.array([
+                        [int((xc-bw/2)*w), int((yc-bh/2)*h), int(bw*w), int(bh*h)]
+                        for xc, yc, bw, bh in b_norm
+                    ])
+
+                    sam_boxes, sam_classes = [], []
+
+                    for cls_id_str, cfg in final_config.class_config.items():
+                        cls_id = int(cls_id_str)
+                        areas = (b_norm[:, 2] * b_norm[:, 3])
+                        y_cents = b_norm[:, 1]
+
+                        mask = (c_ids == cls_id) & (scores >= cfg["conf"]) & \
+                               (areas <= cfg["max_area"]) & (y_cents >= cfg["min_y"]) & (y_cents <= cfg["max_y"])
+
+                        c_boxes_abs, c_scores = b_abs[mask], scores[mask]
+                        indices = cv2.dnn.NMSBoxes(
+                            bboxes=c_boxes_abs.tolist(),
+                            scores=c_scores.tolist(),
+                            score_threshold=cfg["conf"],
+                            nms_threshold=cfg["nms"]
+                        )
+
+                        if len(indices) > 0:
+                            for idx in indices.flatten():
+                                bx, by, bw_b, bh_b = c_boxes_abs[idx]
+                                x1, y1, x2, y2 = bx, by, bx + bw_b, by + bh_b
+                                sam_boxes.append([x1, y1, x2, y2])
+                                sam_classes.append(cls_id)
+
+                    if sam_boxes:
+                        masks = self.dino.extract_sam2_masks(frame, sam_boxes, sam_classes)
+                        yolo_lines = []
+                        annotated_frame, overlay = frame.copy(), frame.copy()
+
+                        for i, mask_single in enumerate(masks):
+                            cls_target = sam_classes[i]
+                            cfg_class = final_config.class_config[str(cls_target) if str(cls_target) in final_config.class_config else cls_target]
+                            solidity_limit = cfg_class.get("max_solidity", 1.0)
+
+                            m = mask_single[0]
+                            color = COLOR_PALETTE[cls_target % len(COLOR_PALETTE)]
+
+                            contours, _ = cv2.findContours(m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                            if contours:
+                                main_cnt = max(contours, key=cv2.contourArea)
+
+                                real_area = cv2.contourArea(main_cnt)
+                                hull = cv2.convexHull(main_cnt)
+                                hull_area = cv2.contourArea(hull)
+                                solidity = (real_area / hull_area) if hull_area > 0 else 1.0
+
+                                if solidity > solidity_limit:
+                                    continue
+
+                                if real_area > 300:
+                                    overlay[m.astype(bool)] = color
+                                    cnt_flat = main_cnt.flatten().astype(float)
+                                    # Normalize coordinates for YOLO format
+                                    cnt_flat[0::2] /= w
+                                    cnt_flat[1::2] /= h
+                                    coords_str = " ".join([f"{val:.6f}" for val in cnt_flat])
+                                    yolo_lines.append(f"{cls_target} {coords_str}")
+                                    cv2.drawContours(annotated_frame, [main_cnt], -1, color, 2)
+
+                        annotated_frame = cv2.addWeighted(overlay, 0.4, annotated_frame, 0.6, 0)
+
+                        if yolo_lines:
+                            label_path = os.path.join(self.dd, "labels", f"{base_name}.txt")
+                            with open(label_path, "w") as f_txt:
+                                f_txt.write("\n".join(yolo_lines))
+
+                            cv2.imwrite(os.path.join(self.dd, f"{base_name}.jpg"), frame)
+                            cv2.imwrite(os.path.join(self.dd, "annotated", f"{base_name}_viz.jpg"), annotated_frame)
+
+                            print(f"[AUTO] Frame {frame_idx_real}/{total_frames} -> ID {dataset_id:06d} ({len(yolo_lines)} Polygons).")
+                            dataset_id += 1
+                else:
+                    print(f"[SKIP] Frame {frame_idx_real}/{total_frames} - No objects.")
+            else:
+                print(f"[SKIP] Frame {frame_idx_real}/{total_frames} - Similarity Bypass.")
+            frame_idx_real += 1
+
+        if not is_folder: cap.release()
+        print("="*60 + "\n🏁 SEGMENTATION DATASET DONE (V3).\n" + "="*60)
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        input_path = os.path.abspath(sys.argv[1])
+    else:
+        input_path = os.getenv("VIDEO_INPUT_PATH", "/app/workspace/input_video/video.mp4")
+
+    if not os.path.exists(input_path):
+        print(f"❌ CRUCIAL ERROR: The file or folder does not exist: {input_path}")
+        sys.exit(1)
+
+    print(f"🎬 PROCESSING INPUT: {input_path}")
+
+    FrameworkOrchestrator(
+        input_path,
+        "output/temp_frames",
+        "output/dataset_final"
+    ).start_pipeline()
