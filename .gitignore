@@ -1,0 +1,14 @@
+# secrets
+*.key
+.env
+token.txt
+# data, weights, outputs
+*.mp4
+*.tar
+*.zip
+*.pt
+*.pth
+hitl_output/
+output/
+optimal_profile.json
+__pycache__/
