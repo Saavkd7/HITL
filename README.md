@@ -2,10 +2,10 @@
 
 **Calibrate for a few minutes, then label a whole video automatically.**
 
-[![Download](https://img.shields.io/badge/Download-v1.0.0--beta-brightgreen)](https://github.com/Saavkd7/HITL/archive/refs/tags/v1.0.0-beta.zip)
-[![License](https://img.shields.io/badge/License-Apache--2.0-blue)](LICENSE)
+[![Download](https://img.shields.io/badge/Download-v1.1.0--beta-brightgreen)](https://github.com/Saavkd7/HITL/archive/refs/tags/v1.1.0-beta.zip)
+[![License](https://img.shields.io/badge/License-AGPL--3.0-blue)](LICENSE)
 
-**[Download the tool (ZIP)](https://github.com/Saavkd7/HITL/archive/refs/tags/v1.0.0-beta.zip)** or see all [releases](https://github.com/Saavkd7/HITL/releases).
+**[Download the tool (ZIP)](https://github.com/Saavkd7/HITL/archive/refs/tags/v1.1.0-beta.zip)** or see all [releases](https://github.com/Saavkd7/HITL/releases).
 
 HITL is an open-vocabulary auto-labeler for driving and surveillance video. **GroundingDINO** finds the
 objects from a text prompt ("person", "car", ...) and **SAM 2.1** cuts out their masks. Detectors like
@@ -37,7 +37,7 @@ flowchart LR
    box area and the vertical band where objects may appear (useful to ignore your own car's hood).
 3. **Labeling (automatic).** Every frame (for videos, one every 0.5 s) goes through GroundingDINO, then your
    filters, then SAM 2.1. Masks become YOLO polygons. Objects split by an occlusion are joined into one
-   polygon, the same way the Ultralytics COCO converter does it.
+   polygon through zero-width bridges.
 4. **Safety gate.** Frames that look unlike anything you calibrated on are not labeled blindly. They are set
    aside in `ambiguity/` for a human to check.
 
@@ -185,5 +185,9 @@ Built on [GroundingDINO](https://github.com/IDEA-Research/GroundingDINO) (IDEA R
 [SAM 2](https://github.com/facebookresearch/sam2) (Meta AI), both Apache-2.0. Their weights are
 downloaded from the official sources when the image is built. This repository does not redistribute them.
 
-Copyright 2026 Kevin Saavedra ([@Saavkd7](https://github.com/Saavkd7)). Code released under the
-[Apache-2.0 license](LICENSE). If you redistribute it, keep the license and the [NOTICE](NOTICE) file.
+Copyright 2026 Kevin Saavedra ([@Saavkd7](https://github.com/Saavkd7)). HITL is free
+software under the [GNU AGPL-3.0](LICENSE): you may use, change and share it, but if you distribute a
+modified version, or let others use one over a network, you must offer them its source code under the same license.
+
+**Commercial license.** To use HITL in a closed-source product or service, ask the author for a separate
+commercial license through [GitHub](https://github.com/Saavkd7).

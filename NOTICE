@@ -1,7 +1,11 @@
 HITL Auto-Labeler
 Copyright 2026 Kevin Saavedra (https://github.com/Saavkd7)
 
-Licensed under the Apache License, Version 2.0. See the LICENSE file.
+This program is free software: you can redistribute it and/or modify it under the
+terms of the GNU Affero General Public License, version 3, as published by the
+Free Software Foundation. It comes WITHOUT ANY WARRANTY. See the LICENSE file.
+
+A separate commercial license is available from the author.
 
 Third-party components
 ----------------------

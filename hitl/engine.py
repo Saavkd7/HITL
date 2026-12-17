@@ -1,3 +1,5 @@
+# Copyright 2026 Kevin Saavedra
+# SPDX-License-Identifier: AGPL-3.0-only
 # ==========================================
 # engine.py: GroundingDINO (boxes) + SAM 2.1 (masks). Was PRO/new.py.
 # ==========================================

@@ -1,3 +1,5 @@
+# Copyright 2026 Kevin Saavedra
+# SPDX-License-Identifier: AGPL-3.0-only
 # ==========================================
 # Framework.py (Refactored for Docker - Video/Image Hybrid)
 # ==========================================
@@ -61,52 +63,18 @@ COLOR_PALETTE = [(0, 255, 0), (0, 165, 255), (255, 0, 255), (255, 255, 0), (0, 0
 # ==========================================
 # 2b. OCCLUSION-AWARE POLYGON EXTRACTION
 # ==========================================
-# min_index / merge_multi_segment vendored verbatim from
-# ultralytics.data.converter (v8.4.14). Same bridging Ultralytics' official
-# COCO->YOLO converter applies to occlusion-split instances, so YOLO
-# pretrained weights have already seen polygons of this shape. Vendored
-# (not imported) because they are private internals with no semver guarantee
-# and this repo has no CI to catch an upstream rename.
+# An instance split by an occluder (e.g. a pole) comes out of SAM 2 as several
+# separate contours, but a YOLO label line holds a single polygon. The parts are
+# joined with zero-width bridges: go to the next part, walk all around it, and
+# come back through the same bridge.
 
-def min_index(arr1, arr2):
-    """Index pair (i in arr1, j in arr2) of the closest points between two (N,2) arrays."""
-    dis = ((arr1[:, None, :] - arr2[None, :, :]) ** 2).sum(-1)
-    return np.unravel_index(np.argmin(dis, axis=None), dis.shape)
-
-
-def merge_multi_segment(segments):
-    """Merge multiple (N,2) segments into one polygon, bridging consecutive
-    segments at their closest point pair with a zero-area back-and-forth line."""
-    s = []
-    segments = [np.array(i).reshape(-1, 2) for i in segments]
-    idx_list = [[] for _ in range(len(segments))]
-
-    for i in range(1, len(segments)):
-        idx1, idx2 = min_index(segments[i - 1], segments[i])
-        idx_list[i - 1].append(idx1)
-        idx_list[i].append(idx2)
-
-    for k in range(2):
-        if k == 0:
-            for i, idx in enumerate(idx_list):
-                if len(idx) == 2 and idx[0] > idx[1]:
-                    idx = idx[::-1]
-                    segments[i] = segments[i][::-1, :]
-
-                segments[i] = np.roll(segments[i], -idx[0], axis=0)
-                segments[i] = np.concatenate([segments[i], segments[i][:1]])
-                if i in {0, len(idx_list) - 1}:
-                    s.append(segments[i])
-                else:
-                    idx = [0, idx[1] - idx[0]]
-                    s.append(segments[i][idx[0]: idx[1] + 1])
-        else:
-            for i in range(len(idx_list) - 1, -1, -1):
-                if i not in {0, len(idx_list) - 1}:
-                    idx = idx_list[i]
-                    nidx = abs(idx[1] - idx[0])
-                    s.append(segments[i][nidx:])
-    return s
+def splice_ring(ring, part):
+    """Insert the closed contour `part` into the closed contour `ring`, both (N,2)
+    arrays, through a zero-width bridge between their closest pair of points."""
+    sq_dist = ((ring[:, None, :] - part[None, :, :]) ** 2).sum(axis=2)
+    i, j = divmod(int(sq_dist.argmin()), len(part))
+    detour = np.concatenate([part[j:], part[:j + 1]])  # full loop, starts and ends at j
+    return np.concatenate([ring[:i + 1], detour, ring[i:]])
 
 
 def extract_instance_polygon(mask_u8, allow_bridge, min_area=300):
@@ -125,7 +93,7 @@ def extract_instance_polygon(mask_u8, allow_bridge, min_area=300):
     allow_bridge=False (water): separate blobs are separate real puddles, not
     one occluded instance; keep the largest only (previous behavior).
 
-    merge_multi_segment chains parts in list order, so parts are pre-ordered
+    Parts are spliced one at a time into a growing ring, so they are pre-ordered
     by greedy centroid proximity (findContours order is not spatial). If the
     bridged polygon does not rasterize back to a single connected region
     (pathological self-intersection), fall back to the largest part.
@@ -152,7 +120,9 @@ def extract_instance_polygon(mask_u8, allow_bridge, min_area=300):
         remaining.remove(nxt)
 
     segs = [parts[i].reshape(-1, 2).astype(np.float64) for i in order]
-    merged = np.concatenate(merge_multi_segment(segs), axis=0)
+    merged = segs[0]
+    for seg in segs[1:]:
+        merged = splice_ring(merged, seg)
     cnt = merged.round().astype(np.int32).reshape(-1, 1, 2)
 
     x, y, w, h = cv2.boundingRect(cnt)
