@@ -2,6 +2,11 @@
 
 **Calibrate for a few minutes, then label a whole video automatically.**
 
+[![Download](https://img.shields.io/badge/Download-v1.0.0--beta-brightgreen)](https://github.com/Saavkd7/HITL/archive/refs/tags/v1.0.0-beta.zip)
+[![License](https://img.shields.io/badge/License-Apache--2.0-blue)](LICENSE)
+
+**[Download the tool (ZIP)](https://github.com/Saavkd7/HITL/archive/refs/tags/v1.0.0-beta.zip)** or see all [releases](https://github.com/Saavkd7/HITL/releases).
+
 HITL is an open-vocabulary auto-labeler for driving and surveillance video. **GroundingDINO** finds the
 objects from a text prompt ("person", "car", ...) and **SAM 2.1** cuts out their masks. Detectors like
 these are good, but their default settings rarely match what *you* consider a correct label. So HITL
@@ -54,6 +59,8 @@ git clone https://github.com/Saavkd7/HITL.git && cd HITL
 docker build -f docker/Dockerfile -t hitl:latest .   # once; downloads the official model weights
 ./run.sh /path/to/video.mp4 ./my_dataset              # or a folder of .jpg/.png images
 ```
+
+If you downloaded the ZIP, unzip it, open a terminal in that folder and skip the `git clone` line.
 
 The calibration window opens. Tune the labels with the keys below and press **ENTER**. Labeling then
 runs on its own.
@@ -178,4 +185,5 @@ Built on [GroundingDINO](https://github.com/IDEA-Research/GroundingDINO) (IDEA R
 [SAM 2](https://github.com/facebookresearch/sam2) (Meta AI), both Apache-2.0. Their weights are
 downloaded from the official sources when the image is built. This repository does not redistribute them.
 
-Code released under the [Apache-2.0 license](LICENSE). Author: [@Saavkd7](https://github.com/Saavkd7).
+Copyright 2026 Kevin Saavedra ([@Saavkd7](https://github.com/Saavkd7)). Code released under the
+[Apache-2.0 license](LICENSE). If you redistribute it, keep the license and the [NOTICE](NOTICE) file.

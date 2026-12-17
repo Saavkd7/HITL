@@ -1,0 +1,15 @@
+HITL Auto-Labeler
+Copyright 2026 Kevin Saavedra (https://github.com/Saavkd7)
+
+Licensed under the Apache License, Version 2.0. See the LICENSE file.
+
+Third-party components
+----------------------
+The Docker build downloads the following projects and their model weights from
+their official sources. They are not part of this repository, they are not
+covered by the copyright above, and they belong to their respective authors:
+
+- GroundingDINO (IDEA Research), Apache-2.0
+  https://github.com/IDEA-Research/GroundingDINO
+- SAM 2 (Meta AI), Apache-2.0
+  https://github.com/facebookresearch/sam2
